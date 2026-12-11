@@ -36,7 +36,7 @@ jobs:
           git -C upstream config user.email 'ci@users.noreply.github.com'
           git -C upstream add -- 'Source/Games/Far Cry 5/main.cpp' 'Shaders/Far Cry 5/Luma_DuniaResolve.hlsl' README.md
           if ($LASTEXITCODE -ne 0) { throw 'Stage failed' }
-          git -C upstream commit -m "FarCry Enhanced v0.1.2 overlay ($env:GITHUB_SHA)"
+          git -C upstream commit -m "FarCry Enhanced v0.1.3 overlay ($env:GITHUB_SHA)"
           if ($LASTEXITCODE -ne 0) { throw 'Commit failed' }
       - name: Validate HLSL entry points
         if: matrix.variant == 'enhanced'
@@ -57,15 +57,15 @@ jobs:
         shell: pwsh
         run: |
           $variant = '${{ matrix.variant }}'
-          $version = "v0.1.2-$variant"
+          $version = "v0.1.3-$variant"
           & ./upstream/package.ps1 -Version $version
           Rename-Item -LiteralPath "upstream/artifacts/Far-Cry-5-DLSS-$version.zip" -NewName "FarCry-Enhanced-FC5-$version.zip"
           $zip = Get-Item "upstream/artifacts/FarCry-Enhanced-FC5-$version.zip"
           "$((Get-FileHash $zip.FullName).Hash)  $($zip.Name)" | Set-Content -Encoding ascii "$($zip.FullName).sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry-Enhanced-FC5-v0.1.2-${{ matrix.variant }}
+          name: FarCry-Enhanced-FC5-v0.1.3-${{ matrix.variant }}
           path: |
-            upstream/artifacts/FarCry-Enhanced-FC5-v0.1.2-${{ matrix.variant }}.zip
-            upstream/artifacts/FarCry-Enhanced-FC5-v0.1.2-${{ matrix.variant }}.zip.sha256
+            upstream/artifacts/FarCry-Enhanced-FC5-v0.1.3-${{ matrix.variant }}.zip
+            upstream/artifacts/FarCry-Enhanced-FC5-v0.1.3-${{ matrix.variant }}.zip.sha256
           if-no-files-found: error

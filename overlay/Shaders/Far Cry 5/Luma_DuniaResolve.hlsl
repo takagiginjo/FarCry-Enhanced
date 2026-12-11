@@ -1,4 +1,4 @@
-// FarCry Enhanced v0.1.2: depth/velocity boundary rejection.
+// FarCry Enhanced v0.1.3: shutter-scaled radius, contrast protection, velocity diagnostic.
 // Based on HenDGS Far Cry 5 DLSS / Luma Framework by Filippo Tarpini.
 #include "HDR_Color.hlsl"
 cbuffer ResolveCB : register(b0)
@@ -47,6 +47,15 @@ float SurfaceConfidence(float2 uv, uint2 size, float z0, float2 v0)
     float2 vv=VelocityUV(uv,size)*ResolveParams.xy;
     return dw*VelocityConfidence(v0,vv);
 }
+// Contrast protection supplements coarse depth and velocity; never expands a tap's footprint.
+float ColorConfidence(float3 a, float3 b)
+{
+    float3 aa=abs(a), bb=abs(b);
+    float scale=max(max(max(aa.r,aa.g),aa.b),max(max(bb.r,bb.g),bb.b));
+    float3 delta=abs(a-b);
+    float contrast=max(max(delta.r,delta.g),delta.b)/max(scale,0.12);
+    return 1.0-smoothstep(0.35,0.85,contrast);
+}
 float3 ResolveVector(float4 position)
 {
     int2 p=int2(position.xy);
@@ -61,7 +70,13 @@ float3 ResolveVector(float4 position)
     if(!all(isfinite(v))) return center;
     float2 vpx=v*ResolveParams.xy;
     if(ResolveParams.w>1.5)
-        return float3(saturate(0.5+vpx.x/64.0),saturate(0.5+vpx.y/64.0),saturate(length(vpx)/32.0));
+    {
+        // Black = stationary; red/green = signed horizontal/vertical; blue = speed.
+        float2 diagnostic=vpx/max(ResolveParams.y/1080.0,0.001);
+        float speed1080=length(diagnostic);
+        float2 signedColor=0.5+0.5*clamp(diagnostic/16.0,-1.0,1.0);
+        return float3(signedColor,saturate(speed1080/32.0))*smoothstep(0.1,1.0,speed1080);
+    }
     if(ResolveParams.z<=0) return center;
     float z0=Depth.Load(int3(RenderPixel(uv,size),0));
     if(!isfinite(z0) || z0<0 || z0>1) return center;
@@ -77,13 +92,16 @@ float3 ResolveVector(float4 position)
     edge=min(edge,SurfaceConfidence(uv-float2(0,texel.y),size,z0,vpx));
     if(edge<0.1) return center;
     float edgeFade=smoothstep(0.1,0.8,edge);
-    float2 travel=v*saturate(ResolveParams.z);
-    travel*=min(1.0,min(MotionParams.w,48.0)/max(speed,0.001))*edgeFade;
+    // Cap full-frame velocity BEFORE shutter multiplication so reducing shutter
+    // remains effective even for high-magnitude/dilated engine vectors.
+    float fullSpeed=length(vpx);
+    float cap=min(MotionParams.w,24.0*ResolveParams.y/1080.0);
+    float2 travel=v*min(1.0,cap/max(fullSpeed,0.001))*saturate(ResolveParams.z)*edgeFade;
     if(length(travel*ResolveParams.xy)<0.5) return center;
     // 32 candidate taps, marched from center out in two independent directions.
     // Stop at the first disocclusion rather than sampling through an occluder.
-    float3 accum=center*2.0;
-    float total=2.0;
+    float3 accum=center*4.0;
+    float total=4.0;
     [unroll] for(int side=0;side<2;++side)
     {
         float direction=side==0?-1.0:1.0;
@@ -98,12 +116,15 @@ float3 ResolveVector(float4 position)
             float2 colorUV=(float2(colorPixel)+0.5)/ResolveParams.xy;
             float conf=SurfaceConfidence(colorUV,size,z0,vpx);
             if(conf<0.15) break;
-            float weight=conf*(1.0-abs(offset));
-            accum+=Resolved.Load(int3(colorPixel,0)).rgb*weight;
+            float3 tap=Resolved.Load(int3(colorPixel,0)).rgb;
+            float contrast=ColorConfidence(center,tap);
+            if(contrast<0.08) break;
+            float weight=conf*contrast*(1.0-abs(offset)*1.5);
+            accum+=tap*weight;
             total+=weight;
         }
     }
-    return lerp(center,accum/total,edgeFade);
+    return lerp(center,accum/total,edgeFade*0.85);
 }
 float4 resolve_sdr_ps(float4 position : SV_Position) : SV_Target
 {
