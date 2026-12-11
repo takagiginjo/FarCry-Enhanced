@@ -1,0 +1,63 @@
+name: Build FarCry Enhanced FC5
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch exact upstream source
+        shell: pwsh
+        run: |
+          git clone https://github.com/HenDGS/fc5-dlss.git upstream
+          if ($LASTEXITCODE -ne 0) { throw 'Clone failed' }
+          git -C upstream checkout 88605f305892c0941e36dc990556b62d9151274f
+          if ($LASTEXITCODE -ne 0) { throw 'Checkout failed' }
+      - name: Apply overlay and commit for package provenance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item -LiteralPath 'overlay/Source/Games/Far Cry 5/main.cpp' -Destination 'upstream/Source/Games/Far Cry 5/main.cpp'
+          Copy-Item -LiteralPath 'overlay/Shaders/Far Cry 5/Luma_ResolveOutput.hlsl' -Destination 'upstream/Shaders/Far Cry 5/Luma_ResolveOutput.hlsl'
+          Add-Content -LiteralPath upstream/README.md -Value ("`n`n" + (Get-Content -Raw README.md))
+          git -C upstream config user.name 'FarCry Enhanced CI'
+          git -C upstream config user.email 'ci@users.noreply.github.com'
+          git -C upstream add -- 'Source/Games/Far Cry 5/main.cpp' 'Shaders/Far Cry 5/Luma_ResolveOutput.hlsl' README.md
+          if ($LASTEXITCODE -ne 0) { throw 'Stage failed' }
+          git -C upstream commit -m "FarCry Enhanced v0.1.0 overlay ($env:GITHUB_SHA)"
+          if ($LASTEXITCODE -ne 0) { throw 'Commit failed' }
+      - name: Validate HLSL entry points
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'FXC not found' }
+          $shader = 'upstream/Shaders/Far Cry 5/Luma_ResolveOutput.hlsl'
+          foreach ($entry in @('resolve_sdr_ps','resolve_scrgb_ps')) {
+            & $fxc.FullName /nologo /T ps_5_0 /E $entry /Fo "$env:RUNNER_TEMP/$entry.cso" $shader
+            if ($LASTEXITCODE -ne 0) { throw "Shader compile failed: $entry" }
+          }
+      - name: Build addon
+        shell: pwsh
+        run: |
+          & ./upstream/build.ps1 -Configuration Release
+      - name: Package
+        shell: pwsh
+        run: |
+          & ./upstream/package.ps1 -Version v0.1.0-enhanced
+          Rename-Item -LiteralPath 'upstream/artifacts/Far-Cry-5-DLSS-v0.1.0-enhanced.zip' -NewName 'FarCry-Enhanced-FC5-v0.1.0.zip'
+          $zip = Get-Item 'upstream/artifacts/FarCry-Enhanced-FC5-v0.1.0.zip'
+          "$((Get-FileHash $zip.FullName).Hash)  $($zip.Name)" | Set-Content -Encoding ascii "$($zip.FullName).sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FarCry-Enhanced-FC5-v0.1.0
+          path: |
+            upstream/artifacts/FarCry-Enhanced-FC5-v0.1.0.zip
+            upstream/artifacts/FarCry-Enhanced-FC5-v0.1.0.zip.sha256
+          if-no-files-found: error

@@ -1,1 +1,12 @@
-# FarCry-Enhanced
+# FarCry Enhanced v0.1.0 (experimental)
+
+Far Cry 5 first; Far Cry 4 is a future target. Based on [HenDGS/fc5-dlss v1.1.1](https://github.com/HenDGS/fc5-dlss/tree/88605f305892c0941e36dc990556b62d9151274f) and Filippo Tarpini / Luma Framework. Original license applies. Noncommercial project.
+
+## Changes
+32-tap post-DLSS/DLAA vector motion blur, live 0–100% shutter (default 50%), persistent enable and shutter, depth/velocity rejection, 64 output-pixel cap, velocity visualization, RCAS removed from successful DLSS/DLAA resolve. Native fallback and HDR color conversion remain intact. Weapon animation coverage and native sharpening outside the resolve are unverified.
+
+## Build and install
+Actions builds a pinned upstream checkout with the two overlay files and packages it using upstream scripts. Download the FarCry-Enhanced-FC5 artifact from a successful run and extract the inner ZIP into the game root (contains bin/). Back up original addon and Luma shaders first; keep the existing compatible ReShade addon loader. Do not mix new shaders and old addon. Clear stale Luma shader cache if required by upstream docs.
+
+## Test
+Start with SDR, TAA, 100% resolution (DLAA), dynamic resolution off, native motion blur off if possible. In Luma, toggle Vector Motion Blur, compare 0/50/100% shutter, visualize vectors while reloading with a stationary camera, test ADS and NPCs, then DLSS at lower scale. Debug visualization is session-only. No game testing yet. Native HDR10/PQ retains upstream native TAA fallback.
