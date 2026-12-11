@@ -1,4 +1,4 @@
-// FarCry Enhanced: experimental post-DLSS vector blur.
+// FarCry Enhanced v0.1.2: depth/velocity boundary rejection.
 // Based on HenDGS Far Cry 5 DLSS / Luma Framework by Filippo Tarpini.
 #include "HDR_Color.hlsl"
 cbuffer ResolveCB : register(b0)
@@ -18,50 +18,92 @@ float2 VelocityUV(float2 uv, uint2 size)
 {
     return Motion.Load(int3(RenderPixel(uv,size),0)) * MotionParams.xy / float2(size);
 }
+// Relative device-depth comparison: no assumptions about projection near/far.
+// Conservative at silhouettes, including near-zero reversed-Z sky.
+float DepthConfidence(float a, float b)
+{
+    if (!isfinite(a) || !isfinite(b) || a < 0 || a > 1 || b < 0 || b > 1) return 0;
+    float rel = abs(a-b) / max(max(abs(a),abs(b)),0.00001);
+    return 1.0-smoothstep(0.012,0.035,rel);
+}
+float VelocityConfidence(float2 a, float2 b)
+{
+    if (!all(isfinite(a)) || !all(isfinite(b))) return 0;
+    float sa=length(a), sb=length(b);
+    float tolerance=max(1.0,0.20*max(sa,sb));
+    float weight=1.0-smoothstep(tolerance*0.45,tolerance,length(a-b));
+    // Reject opposite/near-perpendicular motion and stationary/fast transitions.
+    if (max(sa,sb)>2.0 && min(sa,sb)<0.5) return 0;
+    if (min(sa,sb)>1.0)
+        weight *= smoothstep(0.75,0.95,dot(a,b)/max(sa*sb,0.0001));
+    return weight;
+}
+float SurfaceConfidence(float2 uv, uint2 size, float z0, float2 v0)
+{
+    int2 q=RenderPixel(uv,size);
+    float z=Depth.Load(int3(q,0));
+    float dw=DepthConfidence(z0,z);
+    if(dw<=0.001) return 0;
+    float2 vv=VelocityUV(uv,size)*ResolveParams.xy;
+    return dw*VelocityConfidence(v0,vv);
+}
 float3 ResolveVector(float4 position)
 {
-    int2 p = int2(position.xy);
-    float3 center = Resolved.Load(int3(p,0)).rgb;
-    if (ResolveParams.w < 0.5) return center;
+    int2 p=int2(position.xy);
+    float3 center=Resolved.Load(int3(p,0)).rgb;
+    if(ResolveParams.w<0.5) return center;
     uint mw,mh,dw,dh;
     Motion.GetDimensions(mw,mh); Depth.GetDimensions(dw,dh);
-    if (mw == 0 || mh == 0 || mw != dw || mh != dh) return center;
-    uint2 size = uint2(mw,mh);
-    float2 uv = position.xy / ResolveParams.xy;
-    float2 v = VelocityUV(uv,size);
-    if (!all(isfinite(v))) return center;
-    if (ResolveParams.w > 1.5)
+    if(mw==0 || mh==0 || mw!=dw || mh!=dh) return center;
+    uint2 size=uint2(mw,mh);
+    float2 uv=position.xy/ResolveParams.xy;
+    float2 v=VelocityUV(uv,size);
+    if(!all(isfinite(v))) return center;
+    float2 vpx=v*ResolveParams.xy;
+    if(ResolveParams.w>1.5)
+        return float3(saturate(0.5+vpx.x/64.0),saturate(0.5+vpx.y/64.0),saturate(length(vpx)/32.0));
+    if(ResolveParams.z<=0) return center;
+    float z0=Depth.Load(int3(RenderPixel(uv,size),0));
+    if(!isfinite(z0) || z0<0 || z0>1) return center;
+    float speed=length(vpx)*saturate(ResolveParams.z);
+    if(speed<0.5) return center;
+    // The source vectors may be dilated from half render resolution.
+    // Avoid propagating a coarse velocity across thin geometry/silhouettes.
+    float2 texel=1.0/float2(size);
+    float edge=1.0;
+    edge=min(edge,SurfaceConfidence(uv+float2(texel.x,0),size,z0,vpx));
+    edge=min(edge,SurfaceConfidence(uv-float2(texel.x,0),size,z0,vpx));
+    edge=min(edge,SurfaceConfidence(uv+float2(0,texel.y),size,z0,vpx));
+    edge=min(edge,SurfaceConfidence(uv-float2(0,texel.y),size,z0,vpx));
+    if(edge<0.1) return center;
+    float edgeFade=smoothstep(0.1,0.8,edge);
+    float2 travel=v*saturate(ResolveParams.z);
+    travel*=min(1.0,min(MotionParams.w,48.0)/max(speed,0.001))*edgeFade;
+    if(length(travel*ResolveParams.xy)<0.5) return center;
+    // 32 candidate taps, marched from center out in two independent directions.
+    // Stop at the first disocclusion rather than sampling through an occluder.
+    float3 accum=center*2.0;
+    float total=2.0;
+    [unroll] for(int side=0;side<2;++side)
     {
-        float2 px = v * ResolveParams.xy;
-        return float3(saturate(0.5 + px.x/64.0), saturate(0.5 + px.y/64.0), saturate(length(px)/32.0));
+        float direction=side==0?-1.0:1.0;
+        [loop] for(int i=1;i<=16;++i)
+        {
+            float offset=direction*0.5*(float(i)/16.0);
+            float2 sampleUV=uv+travel*offset;
+            if(any(sampleUV<=0.0)||any(sampleUV>=1.0)) break;
+            // Validate actual color texel, not only the unsnapped UV; point loads
+            // avoid mixing unrelated foreground/background through bilinear color.
+            int2 colorPixel=clamp(int2(sampleUV*ResolveParams.xy),int2(0,0),int2(ResolveParams.xy)-1);
+            float2 colorUV=(float2(colorPixel)+0.5)/ResolveParams.xy;
+            float conf=SurfaceConfidence(colorUV,size,z0,vpx);
+            if(conf<0.15) break;
+            float weight=conf*(1.0-abs(offset));
+            accum+=Resolved.Load(int3(colorPixel,0)).rgb*weight;
+            total+=weight;
+        }
     }
-    float2 travel = v * saturate(ResolveParams.z);
-    float pixels = length(travel * ResolveParams.xy);
-    if (pixels < 0.5) return center;
-    travel *= min(1.0, MotionParams.w / max(pixels,0.001));
-    float z0 = Depth.Load(int3(RenderPixel(uv,size),0));
-    if (!isfinite(z0)) return center;
-    float3 accum = 0; float total = 0;
-    [loop] for (int i=0;i<32;++i)
-    {
-        float offset = ((i+0.5)/32.0)-0.5;
-        float2 sampleUV = uv + travel * offset;
-        if (any(sampleUV <= 0) || any(sampleUV >= 1)) continue;
-        int2 q = RenderPixel(sampleUV,size);
-        float z = Depth.Load(int3(q,0));
-        float2 vv = VelocityUV(sampleUV,size);
-        if (!isfinite(z) || !all(isfinite(vv))) continue;
-        float dz = abs(z-z0) / max(max(abs(z),abs(z0)),0.001);
-        float depthWeight = 1.0-smoothstep(MotionParams.z*0.5, MotionParams.z, dz);
-        float velDelta = length((vv-v)*ResolveParams.xy);
-        float velLimit = max(2.0,0.45*length(v*ResolveParams.xy));
-        float velWeight = 1.0-smoothstep(velLimit*0.5,velLimit,velDelta);
-        float weight = depthWeight*velWeight*(1.0-abs(offset));
-        if (weight <= 0.001) continue;
-        accum += Resolved.SampleLevel(ColorSampler,sampleUV,0).rgb*weight;
-        total += weight;
-    }
-    return total > 0.001 ? accum/total : center;
+    return lerp(center,accum/total,edgeFade);
 }
 float4 resolve_sdr_ps(float4 position : SV_Position) : SV_Target
 {
@@ -69,6 +111,6 @@ float4 resolve_sdr_ps(float4 position : SV_Position) : SV_Target
 }
 float4 resolve_scrgb_ps(float4 position : SV_Position) : SV_Target
 {
-    float3 color = ResolveVector(position);
-    return float4(ResolveParams.w > 1.5 ? color : mul(FC5_2020_TO_709,color),1.0);
+    float3 color=ResolveVector(position);
+    return float4(ResolveParams.w>1.5?color:mul(FC5_2020_TO_709,color),1.0);
 }
