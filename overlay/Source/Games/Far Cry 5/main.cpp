@@ -18,7 +18,7 @@ namespace FC5
    inline bool configured_enable = true, configured_upscale = true;
    inline bool configured_auto_mip_bias = true;
    inline float configured_rcas_sharpness = 0.0f;
-   inline bool dunia_mb = true, dunia_debug = false;
+   inline bool dunia_mb = false, dunia_debug = false;
    inline float dunia_shutter = 50.0f;
    inline bool gpu_timing = false;
    inline bool configured_suspend_reporter = false;
@@ -54,6 +54,7 @@ namespace FC5
       com_ptr<ID3D11ShaderResourceView> resolve_srv;
       com_ptr<ID3D11Buffer> resolve_cb;
       com_ptr<ID3D11SamplerState> dunia_sampler;
+      com_ptr<ID3D11Buffer> dunia_cb;
       DXGI_FORMAT depth_view_format = DXGI_FORMAT_UNKNOWN;
       uint2 size = { 0, 0 };
       uint2 output_size = { 0, 0 };
@@ -238,7 +239,7 @@ namespace FC5
       return true;
    }
 
-   bool DrawResolvedOutput(ID3D11Device* device, ID3D11DeviceContext* ctx, DeviceData& data,
+   bool DrawOriginalOutput(ID3D11Device* device, ID3D11DeviceContext* ctx, DeviceData& data,
       Device& fc, ID3D11RenderTargetView* target, UINT width, UINT height)
    {
       const uint32_t shader = fc.output_encoding == OutputEncoding::ScRGB ? CompileTimeStringHash("Resolve scRGB PS") :
@@ -250,9 +251,35 @@ namespace FC5
       if (!fc.resolve_cb)
       {
          D3D11_BUFFER_DESC desc{};
-         desc.ByteWidth = sizeof(float) * 8; desc.Usage = D3D11_USAGE_DEFAULT;
+         desc.ByteWidth = sizeof(float4); desc.Usage = D3D11_USAGE_DEFAULT;
          desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
          if (FAILED(device->CreateBuffer(&desc, nullptr, &fc.resolve_cb))) return false;
+      }
+      const float4 constants = { float(width), float(height),
+         std::clamp(configured_rcas_sharpness, 0.f, 1.f), 1.f };
+      ctx->UpdateSubresource(fc.resolve_cb.get(), 0, nullptr, &constants, 0, 0);
+      ID3D11Buffer* cb = fc.resolve_cb.get();
+      ctx->PSSetConstantBuffers(0, 1, &cb);
+      DrawCustomPixelShader(ctx, data.default_depth_stencil_state.get(), data.default_blend_state.get(), nullptr,
+         vs->second.get(), ps->second.get(), fc.resolve_srv.get(), target, width, height, false);
+      return true;
+   }
+
+   bool DrawDuniaOutput(ID3D11Device* device, ID3D11DeviceContext* ctx, DeviceData& data,
+      Device& fc, ID3D11RenderTargetView* target, UINT width, UINT height)
+   {
+      const uint32_t shader = fc.output_encoding == OutputEncoding::ScRGB ? CompileTimeStringHash("Dunia scRGB PS") :
+         CompileTimeStringHash("Dunia SDR PS");
+      auto vs = data.native_vertex_shaders.find(CompileTimeStringHash("Copy VS"));
+      auto ps = data.native_pixel_shaders.find(shader);
+      if (!target || vs == data.native_vertex_shaders.end() || !vs->second ||
+         ps == data.native_pixel_shaders.end() || !ps->second) return false;
+      if (!fc.dunia_cb)
+      {
+         D3D11_BUFFER_DESC desc{};
+         desc.ByteWidth = sizeof(float) * 8; desc.Usage = D3D11_USAGE_DEFAULT;
+         desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+         if (FAILED(device->CreateBuffer(&desc, nullptr, &fc.dunia_cb))) return false;
       }
       // Dunia Enhanced: current-frame DLSS resources; preserve copy fallback.
       com_ptr<ID3D11ShaderResourceView> motion_view, depth_view;
@@ -271,20 +298,29 @@ namespace FC5
             ready = SUCCEEDED(device->CreateSamplerState(&sampler, &fc.dunia_sampler));
          }
       }
-      float mode = ready ? (dunia_debug ? 2.f : (dunia_mb ? 1.f : 0.f)) : 0.f;
+      if (!ready) return false;
+      float mode = dunia_debug ? 2.f : 1.f;
       const float constants[8] = { float(width), float(height),
          std::clamp(dunia_shutter, 0.f, 100.f) / 100.f, mode,
          fc.mv_scale.x, fc.mv_scale.y, 0.06f, 64.f };
       ID3D11ShaderResourceView* extra[] = { motion_view.get(), depth_view.get() };
       ctx->PSSetShaderResources(1, 2, extra);
-      ctx->UpdateSubresource(fc.resolve_cb.get(), 0, nullptr, constants, 0, 0);
-      ID3D11Buffer* cb = fc.resolve_cb.get();
+      ctx->UpdateSubresource(fc.dunia_cb.get(), 0, nullptr, constants, 0, 0);
+      ID3D11Buffer* cb = fc.dunia_cb.get();
       ctx->PSSetConstantBuffers(0, 1, &cb);
       DrawCustomPixelShader(ctx, data.default_depth_stencil_state.get(), data.default_blend_state.get(), fc.dunia_sampler.get(),
          vs->second.get(), ps->second.get(), fc.resolve_srv.get(), target, width, height, false);
       ID3D11ShaderResourceView* clear_extra[2] = {};
       ctx->PSSetShaderResources(1, 2, clear_extra);
       return true;
+   }
+
+   bool DrawResolvedOutput(ID3D11Device* device, ID3D11DeviceContext* ctx, DeviceData& data,
+      Device& fc, ID3D11RenderTargetView* target, UINT width, UINT height)
+   {
+      if ((dunia_mb || dunia_debug) && DrawDuniaOutput(device, ctx, data, fc, target, width, height))
+         return true;
+      return DrawOriginalOutput(device, ctx, data, fc, target, width, height);
    }
 }
 
@@ -296,7 +332,7 @@ public:
    {
       reshade::get_config_value(nullptr, NAME, "FC5EnableDLSS", FC5::configured_enable);
       reshade::get_config_value(nullptr, NAME, "FC5MatchDisplay", FC5::configured_upscale);
-      reshade::get_config_value(nullptr, NAME, "DuniaVectorMB", FC5::dunia_mb);
+      FC5::dunia_mb = false; // Diagnostic build: opt in only after loading gameplay.
       reshade::get_config_value(nullptr, NAME, "DuniaShutterSpeed", FC5::dunia_shutter);
       FC5::dunia_shutter = std::clamp(FC5::dunia_shutter, 0.f, 100.f);
       FC5::configured_rcas_sharpness = 0.f;
@@ -317,6 +353,10 @@ public:
          ShaderDefinition{ "Luma_ResolveOutput", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "resolve_sdr_ps" });
       native_shaders_definitions.emplace(CompileTimeStringHash("Resolve scRGB PS"),
          ShaderDefinition{ "Luma_ResolveOutput", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "resolve_scrgb_ps" });
+      native_shaders_definitions.emplace(CompileTimeStringHash("Dunia SDR PS"),
+         ShaderDefinition{ "Luma_DuniaResolve", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "resolve_sdr_ps" });
+      native_shaders_definitions.emplace(CompileTimeStringHash("Dunia scRGB PS"),
+         ShaderDefinition{ "Luma_DuniaResolve", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "resolve_scrgb_ps" });
       luma_settings_cbuffer_index = luma_data_cbuffer_index = luma_ui_cbuffer_index = -1;
    }
    void OnCreateDevice(ID3D11Device* device, DeviceData& data) override
@@ -773,8 +813,7 @@ public:
          reshade::set_config_value(nullptr, NAME, "FC5MatchDisplay", fc.upscale);
       }
       ImGui::SeparatorText("FarCry Enhanced (experimental)");
-      if (ImGui::Checkbox("Vector Motion Blur", &FC5::dunia_mb))
-         reshade::set_config_value(nullptr, NAME, "DuniaVectorMB", FC5::dunia_mb);
+      ImGui::Checkbox("Vector Motion Blur (enable after loading)", &FC5::dunia_mb);
       if (ImGui::SliderFloat("Shutter Speed", &FC5::dunia_shutter, 0.f, 100.f, "%.0f%%"))
          reshade::set_config_value(nullptr, NAME, "DuniaShutterSpeed", FC5::dunia_shutter);
       ImGui::Checkbox("Visualize motion vectors", &FC5::dunia_debug);
