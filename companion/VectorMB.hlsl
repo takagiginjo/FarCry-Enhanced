@@ -1,6 +1,6 @@
-// FarCry Enhanced v0.1.3: shutter-scaled radius, contrast protection, velocity diagnostic.
+// FarCry VectorMB companion v0.2.0: shutter-scaled radius, contrast protection, velocity diagnostic.
 // Based on HenDGS Far Cry 5 DLSS / Luma Framework by Filippo Tarpini.
-#include "HDR_Color.hlsl"
+// Input is the already resolved, correctly encoded scene color. No HDR conversion.
 cbuffer ResolveCB : register(b0)
 {
     float4 ResolveParams;
@@ -128,10 +128,5 @@ float3 ResolveVector(float4 position)
 }
 float4 resolve_sdr_ps(float4 position : SV_Position) : SV_Target
 {
-    return float4(ResolveVector(position),1.0);
-}
-float4 resolve_scrgb_ps(float4 position : SV_Position) : SV_Target
-{
-    float3 color=ResolveVector(position);
-    return float4(ResolveParams.w>1.5?color:mul(FC5_2020_TO_709,color),1.0);
+    return float4(ResolveVector(position),Resolved.Load(int3(int2(position.xy),0)).a);
 }

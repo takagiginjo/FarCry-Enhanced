@@ -30,25 +30,33 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Copy-Item -LiteralPath 'overlay/Source/Games/Far Cry 5/main.cpp' -Destination 'upstream/Source/Games/Far Cry 5/main.cpp'
-          Copy-Item -LiteralPath 'overlay/Shaders/Far Cry 5/Luma_DuniaResolve.hlsl' -Destination 'upstream/Shaders/Far Cry 5/Luma_DuniaResolve.hlsl'
+          Copy-Item -LiteralPath 'overlay/package.ps1' -Destination 'upstream/package.ps1'
           Add-Content -LiteralPath upstream/README.md -Value ("`n`n" + (Get-Content -Raw README.md))
           git -C upstream config user.name 'FarCry Enhanced CI'
           git -C upstream config user.email 'ci@users.noreply.github.com'
-          git -C upstream add -- 'Source/Games/Far Cry 5/main.cpp' 'Shaders/Far Cry 5/Luma_DuniaResolve.hlsl' README.md
+          git -C upstream add -- 'Source/Games/Far Cry 5/main.cpp' package.ps1 README.md
           if ($LASTEXITCODE -ne 0) { throw 'Stage failed' }
-          git -C upstream commit -m "FarCry Enhanced v0.1.3 overlay ($env:GITHUB_SHA)"
+          git -C upstream commit -m "FarCry Enhanced v0.2.0 overlay ($env:GITHUB_SHA)"
           if ($LASTEXITCODE -ne 0) { throw 'Commit failed' }
-      - name: Validate HLSL entry points
-        if: matrix.variant == 'enhanced'
+      - name: Build independent VectorMB DLL
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $fxc = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           if (!$fxc) { throw 'FXC not found' }
-          $shader = 'upstream/Shaders/Far Cry 5/Luma_DuniaResolve.hlsl'
-          foreach ($entry in @('resolve_sdr_ps','resolve_scrgb_ps')) {
-            & $fxc.FullName /nologo /T ps_5_0 /E $entry /Fo "$env:RUNNER_TEMP/$entry.cso" $shader
-            if ($LASTEXITCODE -ne 0) { throw "Shader compile failed: $entry" }
-          }
+          $dir = (Resolve-Path companion).Path
+          & $fxc.FullName /nologo /T ps_5_0 /E resolve_sdr_ps /Fh "$dir/VectorMBBytecode.h" /Vn g_VectorMB "$dir/VectorMB.hlsl"
+          if ($LASTEXITCODE -ne 0) { throw 'VectorMB shader compilation failed' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio missing' }
+          $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+          Push-Location $dir
+          try {
+            $cmd = 'call "' + $vcvars + '" && cl /nologo /std:c++17 /O2 /EHsc /MT /LD VectorMB.cpp /link /OUT:FarCry-VectorMB.dll'
+            & cmd.exe /d /c $cmd
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path FarCry-VectorMB.dll)) { throw 'Companion compile failed' }
+          } finally { Pop-Location }
       - name: Build addon
         shell: pwsh
         run: |
@@ -57,15 +65,20 @@ jobs:
         shell: pwsh
         run: |
           $variant = '${{ matrix.variant }}'
-          $version = "v0.1.3-$variant"
-          & ./upstream/package.ps1 -Version $version
+          $version = "v0.2.0-$variant"
+          & ./upstream/package.ps1 -Version $version -CompanionPath (Resolve-Path companion/FarCry-VectorMB.dll).Path
           Rename-Item -LiteralPath "upstream/artifacts/Far-Cry-5-DLSS-$version.zip" -NewName "FarCry-Enhanced-FC5-$version.zip"
           $zip = Get-Item "upstream/artifacts/FarCry-Enhanced-FC5-$version.zip"
           "$((Get-FileHash $zip.FullName).Hash)  $($zip.Name)" | Set-Content -Encoding ascii "$($zip.FullName).sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry-Enhanced-FC5-v0.1.3-${{ matrix.variant }}
+          name: FarCry-Enhanced-FC5-v0.2.0-${{ matrix.variant }}
           path: |
-            upstream/artifacts/FarCry-Enhanced-FC5-v0.1.3-${{ matrix.variant }}.zip
-            upstream/artifacts/FarCry-Enhanced-FC5-v0.1.3-${{ matrix.variant }}.zip.sha256
+            upstream/artifacts/FarCry-Enhanced-FC5-v0.2.0-${{ matrix.variant }}.zip
+            upstream/artifacts/FarCry-Enhanced-FC5-v0.2.0-${{ matrix.variant }}.zip.sha256
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FarCry-VectorMB-v0.2.0-companion-only
+          path: companion/FarCry-VectorMB.dll
           if-no-files-found: error

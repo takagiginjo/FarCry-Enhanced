@@ -12,6 +12,7 @@
 #include "borderless_hdr.h"
 #include "gpu_probe.h"
 #include "reporter_control.h"
+#include <string>
 
 namespace FC5
 {
@@ -53,8 +54,8 @@ namespace FC5
       com_ptr<ID3D11UnorderedAccessView> motion_uav, input_color_uav;
       com_ptr<ID3D11ShaderResourceView> resolve_srv;
       com_ptr<ID3D11Buffer> resolve_cb;
-      com_ptr<ID3D11SamplerState> dunia_sampler;
-      com_ptr<ID3D11Buffer> dunia_cb;
+      void* dunia_companion = nullptr;
+      uint64_t dunia_passes = 0, dunia_skips = 0;
       DXGI_FORMAT depth_view_format = DXGI_FORMAT_UNKNOWN;
       uint2 size = { 0, 0 };
       uint2 output_size = { 0, 0 };
@@ -265,62 +266,68 @@ namespace FC5
       return true;
    }
 
-   bool DrawDuniaOutput(ID3D11Device* device, ID3D11DeviceContext* ctx, DeviceData& data,
-      Device& fc, ID3D11RenderTargetView* target, UINT width, UINT height)
+   // Versioned in-process bridge. The companion is optional and owns all blur GPU resources.
+   struct DuniaBridge
    {
-      const uint32_t shader = fc.output_encoding == OutputEncoding::ScRGB ? CompileTimeStringHash("Dunia scRGB PS") :
-         CompileTimeStringHash("Dunia SDR PS");
-      auto vs = data.native_vertex_shaders.find(CompileTimeStringHash("Copy VS"));
-      auto ps = data.native_pixel_shaders.find(shader);
-      if (!target || vs == data.native_vertex_shaders.end() || !vs->second ||
-         ps == data.native_pixel_shaders.end() || !ps->second) return false;
-      if (!fc.dunia_cb)
+      using Draw = HRESULT (WINAPI*)(void**, ID3D11DeviceContext*, ID3D11RenderTargetView*,
+         ID3D11Texture2D*, ID3D11Texture2D*, float, float, float, UINT);
+      using Destroy = void (WINAPI*)(void*);
+      using Version = UINT (WINAPI*)();
+      Draw draw = nullptr;
+      Destroy destroy = nullptr;
+      DuniaBridge()
       {
-         D3D11_BUFFER_DESC desc{};
-         desc.ByteWidth = sizeof(float) * 8; desc.Usage = D3D11_USAGE_DEFAULT;
-         desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-         if (FAILED(device->CreateBuffer(&desc, nullptr, &fc.dunia_cb))) return false;
+         HMODULE self = nullptr;
+         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+              reinterpret_cast<LPCWSTR>(&dunia_mb), &self)) return;
+         wchar_t path[32768]{};
+         const DWORD n = GetModuleFileNameW(self, path, ARRAYSIZE(path));
+         if (!n || n >= ARRAYSIZE(path)) return;
+         std::wstring full(path, n);
+         auto slash = full.find_last_of(L"\\/");
+         if (slash == std::wstring::npos) return;
+         full.resize(slash + 1);
+         full += L"FarCry-VectorMB.dll";
+         // Intentionally process-lifetime: no FreeLibrary under the loader lock.
+         HMODULE module = nullptr;
+         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, full.c_str(), &module))
+            module = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+         if (!module) return;
+         auto version = reinterpret_cast<Version>(GetProcAddress(module, "DuniaBlur_Version"));
+         auto d = reinterpret_cast<Draw>(GetProcAddress(module, "DuniaBlur_Draw"));
+         auto x = reinterpret_cast<Destroy>(GetProcAddress(module, "DuniaBlur_Destroy"));
+         if (version && version() == 1 && d && x) { draw = d; destroy = x; }
       }
-      // Dunia Enhanced: current-frame DLSS resources; preserve copy fallback.
-      com_ptr<ID3D11ShaderResourceView> motion_view, depth_view;
-      bool ready = fc.motion && fc.input_depth && !fc.mvs_jittered;
-      if (ready && (dunia_mb || dunia_debug))
-      {
-         ready = SUCCEEDED(device->CreateShaderResourceView(fc.motion.get(), nullptr, &motion_view)) &&
-            SUCCEEDED(device->CreateShaderResourceView(fc.input_depth.get(), nullptr, &depth_view));
-         if (ready && !fc.dunia_sampler)
-         {
-            D3D11_SAMPLER_DESC sampler{};
-            sampler.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-            sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-            sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
-            sampler.MaxAnisotropy = 1; sampler.MaxLOD = D3D11_FLOAT32_MAX;
-            ready = SUCCEEDED(device->CreateSamplerState(&sampler, &fc.dunia_sampler));
-         }
-      }
-      if (!ready) return false;
-      float mode = dunia_debug ? 2.f : 1.f;
-      const float constants[8] = { float(width), float(height),
-         std::clamp(dunia_shutter, 0.f, 100.f) / 100.f, mode,
-         fc.mv_scale.x, fc.mv_scale.y, 0.06f, 64.f };
-      ID3D11ShaderResourceView* extra[] = { motion_view.get(), depth_view.get() };
-      ctx->PSSetShaderResources(1, 2, extra);
-      ctx->UpdateSubresource(fc.dunia_cb.get(), 0, nullptr, constants, 0, 0);
-      ID3D11Buffer* cb = fc.dunia_cb.get();
-      ctx->PSSetConstantBuffers(0, 1, &cb);
-      DrawCustomPixelShader(ctx, data.default_depth_stencil_state.get(), data.default_blend_state.get(), fc.dunia_sampler.get(),
-         vs->second.get(), ps->second.get(), fc.resolve_srv.get(), target, width, height, false);
-      ID3D11ShaderResourceView* clear_extra[2] = {};
-      ctx->PSSetShaderResources(1, 2, clear_extra);
-      return true;
-   }
+   };
+   DuniaBridge& GetDuniaBridge() { static DuniaBridge bridge; return bridge; }
 
    bool DrawResolvedOutput(ID3D11Device* device, ID3D11DeviceContext* ctx, DeviceData& data,
       Device& fc, ID3D11RenderTargetView* target, UINT width, UINT height)
    {
-      if ((dunia_mb || dunia_debug) && DrawDuniaOutput(device, ctx, data, fc, target, width, height))
-         return true;
-      return DrawOriginalOutput(device, ctx, data, fc, target, width, height);
+      // Always finish the original Luma resolve first. Never substitute the blur shader for it.
+      if (!DrawOriginalOutput(device, ctx, data, fc, target, width, height)) return false;
+      if (!(dunia_mb || dunia_debug)) return true;
+      if (!fc.motion || !fc.input_depth || fc.mvs_jittered) { ++fc.dunia_skips; return true; }
+      auto& bridge = GetDuniaBridge();
+      const HRESULT hr = bridge.draw ? bridge.draw(&fc.dunia_companion, ctx, target, fc.motion.get(),
+         fc.input_depth.get(), std::clamp(dunia_shutter, 0.f, 100.f) / 100.f,
+         fc.mv_scale.x, fc.mv_scale.y, dunia_debug ? 2u : 1u) : E_NOINTERFACE;
+      if (hr == S_OK)
+      {
+         if (++fc.dunia_passes == 1)
+            reshade::log::message(reshade::log::level::info, "[Dunia MB] Separate companion pass executed after original Luma resolve.");
+      }
+      else
+      {
+         if (++fc.dunia_skips == 1)
+         {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "[Dunia MB] Companion unavailable or skipped (0x%08X); original output retained.", unsigned(hr));
+            reshade::log::message(reshade::log::level::info, msg);
+         }
+      }
+      return true;
    }
 }
 
@@ -353,10 +360,6 @@ public:
          ShaderDefinition{ "Luma_ResolveOutput", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "resolve_sdr_ps" });
       native_shaders_definitions.emplace(CompileTimeStringHash("Resolve scRGB PS"),
          ShaderDefinition{ "Luma_ResolveOutput", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "resolve_scrgb_ps" });
-      native_shaders_definitions.emplace(CompileTimeStringHash("Dunia SDR PS"),
-         ShaderDefinition{ "Luma_DuniaResolve", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "resolve_sdr_ps" });
-      native_shaders_definitions.emplace(CompileTimeStringHash("Dunia scRGB PS"),
-         ShaderDefinition{ "Luma_DuniaResolve", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "resolve_scrgb_ps" });
       luma_settings_cbuffer_index = luma_data_cbuffer_index = luma_ui_cbuffer_index = -1;
    }
    void OnCreateDevice(ID3D11Device* device, DeviceData& data) override
@@ -370,7 +373,13 @@ public:
    }
    void OnDestroyDeviceData(DeviceData& data) override
    {
-      delete static_cast<FC5::Device*>(data.game); data.game = nullptr;
+      auto* fc = static_cast<FC5::Device*>(data.game);
+      if (fc && fc->dunia_companion)
+      {
+         auto& bridge = FC5::GetDuniaBridge();
+         if (bridge.destroy) bridge.destroy(fc->dunia_companion);
+      }
+      delete fc; data.game = nullptr;
    }
    void OnInitSwapchain(reshade::api::swapchain* swapchain) override
    {
@@ -817,7 +826,9 @@ public:
       if (ImGui::SliderFloat("Shutter Speed", &FC5::dunia_shutter, 0.f, 100.f, "%.0f%%"))
          reshade::set_config_value(nullptr, NAME, "DuniaShutterSpeed", FC5::dunia_shutter);
       ImGui::Checkbox("Visualize motion vectors", &FC5::dunia_debug);
-      ImGui::TextUnformatted("32 taps | RCAS disabled | native TAA fallback unchanged");
+      ImGui::Text("Separate companion pass | drawn: %llu | skipped: %llu",
+         static_cast<unsigned long long>(fc.dunia_passes), static_cast<unsigned long long>(fc.dunia_skips));
+      ImGui::TextUnformatted("32 taps | RCAS disabled | requires valid DLSS data for now");
       if (ImGui::Checkbox("Automatic texture mip LOD bias", &FC5::configured_auto_mip_bias))
          reshade::set_config_value(nullptr, NAME, "FC5AutoMipBias", FC5::configured_auto_mip_bias);
       if (ImGui::IsItemHovered())
