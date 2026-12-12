@@ -1,0 +1,10 @@
+# FarCry VectorMB Standalone v0.3.0 (experimental)
+
+No Luma, NGX, DLSS or companion DLL required. ReShade 6.8.0 full add-on support (API 20), DirectX 11. This first build is scoped to native TAA, SDR, 100% resolution scale, no dynamic resolution. It matches Dunia's motion compute shader, snapshots raw R8G8 encoded velocities and depth at native TAA, and replaces the verified temporal sharpening draw only if its source is the same-frame TAA target and all size/view checks pass. Native TAA/history are not modified. No camera jitter dependency. Native sharpening bypass only at this specific pass; other native sharpening is unverified. HUD is expected to be later; verify. DLSS coexistence, HDR, alternate resolutions and FC4 are not validated. If a check fails, the original draw continues, not a blank image.
+
+## Install
+Back up and move Luma-FarCry5.addon64 and FarCry-VectorMB.dll (if present) out of bin for initial testing. Keep ReShade dxgi.dll and full addon support. Extract this ZIP into the Far Cry 5 root. Set AA TAA, resolution scale 100%, dynamic resolution off, SDR, native motion blur off if possible. No Luma shaders needed. Do not install alongside old Enhanced for the first test.
+
+F7 toggle blur; F8 visualize velocities; F9/F10 decrease/increase shutter by 5%. Default 50%, 32 candidate taps. Blur-off with DisableSharpening=1 uses passthrough; change DisableSharpening=0 in ini if you want native sharpening when blur is off. Black stationary, red/green direction, blue speed. Settings in bin/FarCry-VectorMB.ini; enabled and shutter saved. ReShade.log shows producer/snapshot/drawn/skipped counts every 300 frames. No overlay sliders in this prototype. If game fails, move only this addon out of bin. No game or compile validation yet.
+
+Credits: shader hashes, bindings and nonlinear velocity decode from HenDGS/fc5-dlss v1.1.1 (https://github.com/HenDGS/fc5-dlss/tree/88605f305892c0941e36dc990556b62d9151274f), Filippo Tarpini / Luma Framework, crosire / ReShade. Original license applies to derived work. Noncommercial.
