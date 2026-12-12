@@ -24,7 +24,7 @@ float confidence(float2 uv,uint2 ms,uint2 ds,float z,float2 v) {
     float tol=max(1.25,0.25*max(length(v),length(q)));
     return dw*(1-smoothstep(tol*0.5,tol,length(q-v)));
 }
-float4 main(float4 pos:SV_Position):SV_Target {
+float4 Blur(float4 pos) {
     int2 p=int2(pos.xy);
     float4 center=Scene.Load(int3(p,0));
     if(Params.w<0.5) return center; // Independent zero-sharpening passthrough.
@@ -71,4 +71,26 @@ float4 main(float4 pos:SV_Position):SV_Target {
         }
     }
     return float4(lerp(center.rgb,sum/total,fade*0.85),center.a);
+}
+
+// Rockport-inspired SDR look, not a recreation of the earlier NFS preset.
+// Work in the stored UNORM code values; no assumption about scene-linear encoding.
+float3 Rockport(float3 rgb,float strength) {
+    float3 c=saturate(rgb);
+    float l=dot(c,float3(0.2126,0.7152,0.0722));
+    float3 grade=lerp(l.xxx,c,0.73);
+    float shadow=1.0-smoothstep(0.10,0.67,l);
+    float mid=smoothstep(0.08,0.35,l)*(1.0-smoothstep(0.65,0.95,l));
+    grade*=lerp(float3(1,1,1),float3(0.88,0.98,1.10),shadow);
+    grade+=mid*float3(-0.015,0.004,-0.010);
+    // Soft contrast curve with a lifted toe and unchanged white point.
+    float3 curve=grade*grade*(3.0-2.0*grade);
+    grade=lerp(grade,curve,0.30);
+    grade=max(grade,0.0);
+    return lerp(rgb,saturate(grade),saturate(strength));
+}
+float4 main(float4 pos:SV_Position):SV_Target {
+    float4 color=Blur(pos);
+    if(Params.w<1.5&&Extra.w>0.0)color.rgb=Rockport(color.rgb,Extra.w);
+    return color;
 }

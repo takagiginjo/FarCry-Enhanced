@@ -30,6 +30,7 @@ struct State {
     ComPtr<ID3D11Buffer> cb;
     UINT width=0,height=0;
     bool ready=false,done=false;
+    bool trace=false; UINT trace_count=0;
     uint64_t frames=0, producers=0, captures=0, draws=0, skips=0;
 };
 std::recursive_mutex mutex;
@@ -38,8 +39,10 @@ thread_local bool busy=false;
 struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} };
 bool enabled=true,debug=false,no_sharpen=true;
 float shutter=50,scale_x=1,scale_y=1,max_travel=24;
+bool rockport=false;
+float rockport_strength=65;
 wchar_t ini[MAX_PATH]{};
-bool keys[4]{};
+bool keys[6]{};
 bool key(int n,int vk) { bool v=(GetAsyncKeyState(vk)&0x8000)!=0;bool hit=v&&!keys[n];keys[n]=v;return hit; }
 float readFloat(const wchar_t* name,float def,float lo,float hi) {
     wchar_t buf[64],fallback[32];swprintf_s(fallback,L"%.3f",def);
@@ -51,6 +54,9 @@ void save() {
     WritePrivateProfileStringW(L"VectorMB",L"Enabled",enabled?L"1":L"0",ini);
     wchar_t buf[32];swprintf_s(buf,L"%.0f",shutter);
     WritePrivateProfileStringW(L"VectorMB",L"ShutterSpeed",buf,ini);
+    WritePrivateProfileStringW(L"VectorMB",L"RockportEnabled",rockport?L"1":L"0",ini);
+    swprintf_s(buf,L"%.0f",rockport_strength);
+    WritePrivateProfileStringW(L"VectorMB",L"RockportStrength",buf,ini);
 }
 void log(const char* msg) { reshade::log::message(reshade::log::level::info,msg); }
 uint32_t crc(const void* data,size_t n) {
@@ -66,7 +72,7 @@ void init_pipeline(ra::device* d,ra::pipeline_layout,uint32_t n,const ra::pipeli
         auto& sh=*static_cast<const ra::shader_desc*>(so[i].data);
         if(!sh.code||!sh.code_size) continue;
         auto h=crc(sh.code,sh.code_size);
-        if(h==MV||h==TAA||h==ADS||h==SHARP) {
+        if(so[i].type==ra::pipeline_subobject_type::pixel_shader||h==MV) {
             std::lock_guard lock(mutex);states[d].hashes[p.handle]=h;
         }
     }
@@ -120,13 +126,42 @@ bool dispatch(ra::command_list* cl,uint32_t,uint32_t,uint32_t) {
     if(u)u->GetResource(s.producer_motion.GetAddressOf());
     return false; // Never replace or interfere with native MV generation.
 }
+// Bounded, on-demand GPU pass metadata only. No staging/readback or shader dumping.
+void trace_draw(State& s,ID3D11DeviceContext* ctx,uint32_t h,UINT count,bool indexed) {
+    if(!s.trace||!h||s.trace_count>=160||count>6||count<3)return;
+    ComPtr<ID3D11RenderTargetView> rtv;ComPtr<ID3D11DepthStencilView> dsv;
+    ctx->OMGetRenderTargets(1,rtv.GetAddressOf(),dsv.GetAddressOf());
+    if(!rtv||dsv)return;
+    ComPtr<ID3D11Resource> target;rtv->GetResource(target.GetAddressOf());
+    D3D11_TEXTURE2D_DESC td{};if(!texture(target.Get(),td))return;
+    D3D11_VIEWPORT vp{};UINT n=1;ctx->RSGetViewports(&n,&vp);
+    if(n!=1||vp.TopLeftX!=0||vp.TopLeftY!=0||vp.Width!=float(td.Width)||vp.Height!=float(td.Height))return;
+    D3D11_RENDER_TARGET_VIEW_DESC rv{};rtv->GetDesc(&rv);
+    ID3D11ShaderResourceView* srvs[4]{};ctx->PSGetShaderResources(0,4,srvs);
+    char msg[1024];int used=sprintf_s(msg,"[DuniaTrace] frame=%llu seq=%u PS=%08X %s=%u RT=%p %ux%u fmt=%u",
+        s.frames,++s.trace_count,h,indexed?"indices":"vertices",count,static_cast<void*>(target.Get()),td.Width,td.Height,unsigned(rv.Format));
+    for(UINT i=0;i<4;++i) {
+        if(!srvs[i])continue;
+        ComPtr<ID3D11ShaderResourceView> view;view.Attach(srvs[i]);
+        ComPtr<ID3D11Resource> resource;view->GetResource(resource.GetAddressOf());
+        D3D11_TEXTURE2D_DESC d{};if(!texture(resource.Get(),d))continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC vd{};view->GetDesc(&vd);
+        if(used>0&&used<850) {
+            int added=sprintf_s(msg+used,sizeof(msg)-used," t%u=%p %ux%u fmt=%u",i,static_cast<void*>(resource.Get()),d.Width,d.Height,unsigned(vd.Format));
+            if(added>0)used+=added;
+        }
+    }
+    if(used>0)log(msg);
+}
 bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,UINT firstinst,bool indexed) {
     if(busy||instances!=1)return false;auto* ctx=context(cl);if(!ctx)return false;
     std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
-    auto& s=it->second;if(s.done)return false;
+    auto& s=it->second;if(s.done&&!s.trace)return false;
     ComPtr<ID3D11PixelShader> original;ctx->PSGetShader(original.GetAddressOf(),nullptr,nullptr);
-    const auto h=hash(s,original.Get());if(h!=TAA&&h!=ADS&&h!=SHARP)return false;
+    const auto h=hash(s,original.Get());
     Guard guard;
+    trace_draw(s,ctx,h,count,indexed);
+    if(s.done||(h!=TAA&&h!=ADS&&h!=SHARP))return false;
     ComPtr<ID3D11ShaderResourceView> t0,t2;ctx->PSGetShaderResources(0,1,t0.GetAddressOf());
     ctx->PSGetShaderResources(2,1,t2.GetAddressOf());
     ComPtr<ID3D11Resource> source,target;if(t0)t0->GetResource(source.GetAddressOf());
@@ -160,7 +195,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
        dsv) {++s.skips;return false;}
     D3D11_VIEWPORT vp{};UINT vn=1;ctx->RSGetViewports(&vn,&vp);
     if(vn!=1||vp.TopLeftX!=0||vp.TopLeftY!=0||vp.Width!=float(td.Width)||vp.Height!=float(td.Height)) {++s.skips;return false;}
-    if(!enabled&&!debug&&!no_sharpen)return false;
+    if(!enabled&&!debug&&!no_sharpen&&!rockport)return false;
     ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());
     if(!s.ps&&FAILED(dev->CreatePixelShader(g_VectorMB,sizeof(g_VectorMB),nullptr,s.ps.GetAddressOf())))return false;
     if(!s.cb) {
@@ -174,7 +209,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     if(cn)return false;
     ID3D11ShaderResourceView* saved[3]{};ctx->PSGetShaderResources(0,3,saved);
     ComPtr<ID3D11Buffer> prevcb;ctx->PSGetConstantBuffers(0,1,prevcb.GetAddressOf());
-    const float cb[8]={float(td.Width),float(td.Height),shutter/100,debug?2.f:(enabled?1.f:0.f),scale_x,scale_y,max_travel,0};
+    const float cb[8]={float(td.Width),float(td.Height),shutter/100,debug?2.f:(enabled?1.f:0.f),scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f};
     ctx->UpdateSubresource(s.cb.Get(),0,nullptr,cb,0,0);
     ID3D11Buffer* buffer=s.cb.Get();
     ID3D11ShaderResourceView* resources[]={t0.Get(),s.motion.view.Get(),s.depth.view.Get()};
@@ -194,14 +229,21 @@ void present(ra::command_queue* q,ra::swapchain*,const ra::rect*,const ra::rect*
     if(q->get_device()->get_api()!=ra::device_api::d3d11)return;
     std::lock_guard lock(mutex);auto it=states.find(q->get_device());if(it==states.end())return;
     auto& s=it->second;s.ready=false;s.done=false;s.taa_target.Reset();s.producer_depth.Reset();s.producer_motion.Reset();
+    if(s.trace) {
+        char m[128];sprintf_s(m,"[DuniaTrace] END frame=%llu records=%u (limit=160)",s.frames,s.trace_count);log(m);
+        s.trace=false;
+    }
     DWORD foreground=0;GetWindowThreadProcessId(GetForegroundWindow(),&foreground);
     if(foreground==GetCurrentProcessId()) {
         bool change=false;
         if(key(0,VK_F7)){enabled=!enabled;change=true;}
         if(key(1,VK_F8)){debug=!debug;change=true;}
-        if(key(2,VK_F9)){shutter=std::max(0.f,shutter-5);change=true;}
-        if(key(3,VK_F10)){shutter=std::min(100.f,shutter+5);change=true;}
-        if(change){save();char m[128];sprintf_s(m,"[FarCry VectorMB] enabled=%d debug=%d shutter=%.0f%%",enabled,debug,shutter);log(m);}
+        const bool shift=(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0;
+        if(key(2,VK_F9)){if(shift)rockport_strength=std::max(0.f,rockport_strength-5);else shutter=std::max(0.f,shutter-5);change=true;}
+        if(key(3,VK_F10)){if(shift)rockport_strength=std::min(100.f,rockport_strength+5);else shutter=std::min(100.f,shutter+5);change=true;}
+        if(key(4,VK_F5)){rockport=!rockport;change=true;}
+        if(key(5,VK_F6)){s.trace=true;s.trace_count=0;log("[DuniaTrace] BEGIN next frame: fullscreen candidate passes, max 160 records");}
+        if(change){save();char m[192];sprintf_s(m,"[FarCry VectorMB] enabled=%d debug=%d shutter=%.0f%% Rockport=%d strength=%.0f%%",enabled,debug,shutter,rockport,rockport_strength);log(m);}
     }
     if(++s.frames%300==0){char m[256];sprintf_s(m,"[FarCry VectorMB] frame=%llu producer=%llu snapshots=%llu drawn=%llu skipped=%llu shutter=%.0f%%",
         s.frames,s.producers,s.captures,s.draws,s.skips,shutter);log(m);}
@@ -218,6 +260,8 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         no_sharpen=GetPrivateProfileIntW(L"VectorMB",L"DisableSharpening",1,ini)!=0;
         shutter=readFloat(L"ShutterSpeed",50,0,100);scale_x=readFloat(L"VelocityScaleX",1,-4,4);
         scale_y=readFloat(L"VelocityScaleY",1,-4,4);max_travel=readFloat(L"MaxTravel1080p",24,1,96);
+        rockport=GetPrivateProfileIntW(L"VectorMB",L"RockportEnabled",0,ini)!=0;
+        rockport_strength=readFloat(L"RockportStrength",65,0,100);
         reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipeline);
         reshade::register_event<reshade::addon_event::destroy_device>(destroy_device);
