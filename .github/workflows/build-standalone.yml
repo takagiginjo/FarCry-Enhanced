@@ -16,6 +16,8 @@ jobs:
         run: |
           git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git reshade
           if ($LASTEXITCODE -ne 0) { throw 'ReShade clone failed' }
+          git -C reshade submodule update --init --depth 1 deps/imgui
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned ImGui checkout failed' }
       - name: Compile shader and addon
         shell: pwsh
         run: |
@@ -24,6 +26,7 @@ jobs:
           if (!$fxc) { throw 'FXC not found' }
           $dir = (Resolve-Path standalone).Path
           $inc = (Resolve-Path reshade/include).Path
+          $imgui = (Resolve-Path reshade/deps/imgui).Path
           & $fxc.FullName /nologo /T ps_5_0 /E main /Fh "$dir/VectorMBBytecode.h" /Vn g_VectorMB "$dir/VectorMB.hlsl"
           if ($LASTEXITCODE -ne 0) { throw 'Shader compile failed' }
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -32,7 +35,7 @@ jobs:
           $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
           Push-Location $dir
           try {
-            $cmd = 'call "' + $vcvars + '" && cl /nologo /std:c++17 /O2 /EHsc /MT /LD /I"' + $inc + '" VectorMB.cpp user32.lib /link /OUT:FarCry-VectorMB.addon64'
+            $cmd = 'call "' + $vcvars + '" && cl /nologo /std:c++17 /O2 /EHsc /MT /LD /I"' + $inc + '" /I"' + $imgui + '" VectorMB.cpp user32.lib /link /OUT:FarCry-VectorMB.addon64'
             & cmd.exe /d /c $cmd
             if ($LASTEXITCODE -ne 0 -or !(Test-Path FarCry-VectorMB.addon64)) { throw 'Addon compile failed' }
           } finally { Pop-Location }
@@ -42,9 +45,9 @@ jobs:
           New-Item -ItemType Directory -Force stage/bin | Out-Null
           Copy-Item standalone/FarCry-VectorMB.addon64,standalone/FarCry-VectorMB.ini stage/bin/
           Copy-Item standalone/README.md,LICENSE.md stage/
-          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.3.1.zip
+          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.3.2.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry-VectorMB-Standalone-v0.3.1
-          path: FarCry-VectorMB-Standalone-v0.3.1.zip
+          name: FarCry-VectorMB-Standalone-v0.3.2
+          path: FarCry-VectorMB-Standalone-v0.3.2.zip
           if-no-files-found: error

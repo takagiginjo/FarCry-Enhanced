@@ -5,6 +5,8 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
+#define ImTextureID ImU64
+#include <imgui.h>
 #include <reshade.hpp>
 #include <unordered_map>
 #include <mutex>
@@ -30,17 +32,21 @@ struct State {
     ComPtr<ID3D11Buffer> cb;
     UINT width=0,height=0;
     bool ready=false,done=false;
-    bool trace=false; UINT trace_count=0;
+    bool trace=false, trace_pending=false, last_drawn=false; UINT trace_count=0,last_trace_count=0;
     uint64_t frames=0, producers=0, captures=0, draws=0, skips=0;
 };
 std::recursive_mutex mutex;
 std::unordered_map<ra::device*,State> states;
 thread_local bool busy=false;
 struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} };
-bool enabled=true,debug=false,no_sharpen=true;
+bool enabled=true,no_sharpen=true;
+int diagnostic=0; // session only: 0 off, 1 motion, 2 depth, 3 rejection, 4 passthrough marker
+bool dirty=false; ULONGLONG edited_at=0;
 float shutter=50,scale_x=1,scale_y=1,max_travel=24;
 bool rockport=false;
 float rockport_strength=65;
+float saturation=73,contrast=30,temperature=-100,darkness=0;
+float depth_reject=100,velocity_reject=100,color_reject=100,edge_protect=100;
 wchar_t ini[MAX_PATH]{};
 bool keys[6]{};
 bool key(int n,int vk) { bool v=(GetAsyncKeyState(vk)&0x8000)!=0;bool hit=v&&!keys[n];keys[n]=v;return hit; }
@@ -50,14 +56,24 @@ float readFloat(const wchar_t* name,float def,float lo,float hi) {
     wchar_t* end=nullptr;float v=wcstof(buf,&end);
     return end!=buf&&std::isfinite(v)?std::clamp(v,lo,hi):def;
 }
+void saveFloat(const wchar_t* name,float value) {
+    wchar_t buf[64];swprintf_s(buf,L"%.3f",value);
+    WritePrivateProfileStringW(L"VectorMB",name,buf,ini);
+}
 void save() {
     WritePrivateProfileStringW(L"VectorMB",L"Enabled",enabled?L"1":L"0",ini);
-    wchar_t buf[32];swprintf_s(buf,L"%.0f",shutter);
-    WritePrivateProfileStringW(L"VectorMB",L"ShutterSpeed",buf,ini);
+    WritePrivateProfileStringW(L"VectorMB",L"DisableSharpening",no_sharpen?L"1":L"0",ini);
     WritePrivateProfileStringW(L"VectorMB",L"RockportEnabled",rockport?L"1":L"0",ini);
-    swprintf_s(buf,L"%.0f",rockport_strength);
-    WritePrivateProfileStringW(L"VectorMB",L"RockportStrength",buf,ini);
+    saveFloat(L"ShutterSpeed",shutter);saveFloat(L"VelocityScaleX",scale_x);
+    saveFloat(L"VelocityScaleY",scale_y);saveFloat(L"MaxTravel1080p",max_travel);
+    saveFloat(L"RockportStrength",rockport_strength);saveFloat(L"Saturation",saturation);
+    saveFloat(L"Contrast",contrast);saveFloat(L"Temperature",temperature);saveFloat(L"Darkness",darkness);
+    saveFloat(L"DepthRejection",depth_reject);saveFloat(L"VelocityRejection",velocity_reject);
+    saveFloat(L"ColorRejection",color_reject);saveFloat(L"EdgeProtection",edge_protect);
+    dirty=false;
 }
+void markEdited() {dirty=true;edited_at=GetTickCount64();}
+
 void log(const char* msg) { reshade::log::message(reshade::log::level::info,msg); }
 uint32_t crc(const void* data,size_t n) {
     uint32_t x=~0u;auto p=static_cast<const unsigned char*>(data);
@@ -195,11 +211,11 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
        dsv) {++s.skips;return false;}
     D3D11_VIEWPORT vp{};UINT vn=1;ctx->RSGetViewports(&vn,&vp);
     if(vn!=1||vp.TopLeftX!=0||vp.TopLeftY!=0||vp.Width!=float(td.Width)||vp.Height!=float(td.Height)) {++s.skips;return false;}
-    if(!enabled&&!debug&&!no_sharpen&&!rockport)return false;
+    if(!enabled&&!diagnostic&&!no_sharpen&&!rockport)return false;
     ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());
     if(!s.ps&&FAILED(dev->CreatePixelShader(g_VectorMB,sizeof(g_VectorMB),nullptr,s.ps.GetAddressOf())))return false;
     if(!s.cb) {
-        D3D11_BUFFER_DESC bd{};bd.ByteWidth=32;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_BUFFER_DESC bd{};bd.ByteWidth=64;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         if(FAILED(dev->CreateBuffer(&bd,nullptr,s.cb.GetAddressOf())))return false;
     }
     // Preserve original PS and dynamic linkage; skip if class instances exist.
@@ -209,7 +225,10 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     if(cn)return false;
     ID3D11ShaderResourceView* saved[3]{};ctx->PSGetShaderResources(0,3,saved);
     ComPtr<ID3D11Buffer> prevcb;ctx->PSGetConstantBuffers(0,1,prevcb.GetAddressOf());
-    const float cb[8]={float(td.Width),float(td.Height),shutter/100,debug?2.f:(enabled?1.f:0.f),scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f};
+    const float cb[16]={float(td.Width),float(td.Height),shutter/100,diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
+        scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
+        saturation/100,contrast/100,temperature/100,darkness/100,
+        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100};
     ctx->UpdateSubresource(s.cb.Get(),0,nullptr,cb,0,0);
     ID3D11Buffer* buffer=s.cb.Get();
     ID3D11ShaderResourceView* resources[]={t0.Get(),s.motion.view.Get(),s.depth.view.Get()};
@@ -228,25 +247,83 @@ bool draw_indexed(ra::command_list* c,uint32_t n,uint32_t i,uint32_t f,int32_t b
 void present(ra::command_queue* q,ra::swapchain*,const ra::rect*,const ra::rect*,uint32_t,const ra::rect*) {
     if(q->get_device()->get_api()!=ra::device_api::d3d11)return;
     std::lock_guard lock(mutex);auto it=states.find(q->get_device());if(it==states.end())return;
-    auto& s=it->second;s.ready=false;s.done=false;s.taa_target.Reset();s.producer_depth.Reset();s.producer_motion.Reset();
+    auto& s=it->second;s.last_drawn=s.done;s.ready=false;s.done=false;s.taa_target.Reset();s.producer_depth.Reset();s.producer_motion.Reset();
     if(s.trace) {
         char m[128];sprintf_s(m,"[DuniaTrace] END frame=%llu records=%u (limit=160)",s.frames,s.trace_count);log(m);
-        s.trace=false;
+        s.last_trace_count=s.trace_count;s.trace=false;
     }
+    if(s.trace_pending){s.trace_pending=false;s.trace=true;s.trace_count=0;log("[DuniaTrace] BEGIN next frame: fullscreen candidate passes, max 160 records");}
+    if(dirty&&GetTickCount64()-edited_at>=500)save();
     DWORD foreground=0;GetWindowThreadProcessId(GetForegroundWindow(),&foreground);
     if(foreground==GetCurrentProcessId()) {
         bool change=false;
         if(key(0,VK_F7)){enabled=!enabled;change=true;}
-        if(key(1,VK_F8)){debug=!debug;change=true;}
+        if(key(1,VK_F8)){diagnostic=diagnostic?0:1;}
         const bool shift=(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0;
         if(key(2,VK_F9)){if(shift)rockport_strength=std::max(0.f,rockport_strength-5);else shutter=std::max(0.f,shutter-5);change=true;}
         if(key(3,VK_F10)){if(shift)rockport_strength=std::min(100.f,rockport_strength+5);else shutter=std::min(100.f,shutter+5);change=true;}
         if(key(4,VK_F5)){rockport=!rockport;change=true;}
         if(key(5,VK_F6)){s.trace=true;s.trace_count=0;log("[DuniaTrace] BEGIN next frame: fullscreen candidate passes, max 160 records");}
-        if(change){save();char m[192];sprintf_s(m,"[FarCry VectorMB] enabled=%d debug=%d shutter=%.0f%% Rockport=%d strength=%.0f%%",enabled,debug,shutter,rockport,rockport_strength);log(m);}
+        if(change){save();char m[192];sprintf_s(m,"[FarCry VectorMB] enabled=%d debug=%d shutter=%.0f%% Rockport=%d strength=%.0f%%",enabled,diagnostic,shutter,rockport,rockport_strength);log(m);}
     }
     if(++s.frames%300==0){char m[256];sprintf_s(m,"[FarCry VectorMB] frame=%llu producer=%llu snapshots=%llu drawn=%llu skipped=%llu shutter=%.0f%%",
         s.frames,s.producers,s.captures,s.draws,s.skips,shutter);log(m);}
+}
+void overlay(ra::effect_runtime* runtime) {
+    std::lock_guard lock(mutex);
+    bool changed=false;
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.2");
+    ImGui::TextWrapped("Standalone D3D11. Native TAA / SDR / 100% scale recommended.");
+    if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
+        changed |= ImGui::Checkbox("Enable Vector Motion Blur",&enabled);
+        changed |= ImGui::SliderFloat("Shutter Speed",&shutter,0,100,"%.0f%%");
+        changed |= ImGui::SliderFloat("Maximum travel at 1080p",&max_travel,1,96,"%.0f px");
+        ImGui::TextUnformatted("32 candidate taps; travel cap scales with shutter.");
+        changed |= ImGui::Checkbox("Bypass temporal sharpening when effects are off",&no_sharpen);
+        ImGui::TextWrapped("Active blur or grading replaces the temporal sharpening pass.");
+    }
+    if(ImGui::CollapsingHeader("Rockport | Hope County",ImGuiTreeNodeFlags_DefaultOpen)) {
+        changed |= ImGui::Checkbox("Enable Rockport atmosphere",&rockport);
+        changed |= ImGui::SliderFloat("Rockport intensity",&rockport_strength,0,100,"%.0f%%");
+        changed |= ImGui::SliderFloat("Saturation",&saturation,0,150,"%.0f%%");
+        changed |= ImGui::SliderFloat("Contrast",&contrast,0,100,"%.0f%%");
+        changed |= ImGui::SliderFloat("Color temperature",&temperature,-100,100,"%.0f");
+        changed |= ImGui::SliderFloat("Darkness",&darkness,0,60,"%.0f%%");
+        ImGui::TextWrapped("Negative temperature cools shadows. Darkness is a midtone curve, not native exposure.");
+        if(ImGui::Button("Reset Rockport controls")) {
+            rockport_strength=65;saturation=73;contrast=30;temperature=-100;darkness=0;changed=true;
+        }
+    }
+    if(ImGui::CollapsingHeader("Diagnostics / rejection",ImGuiTreeNodeFlags_DefaultOpen)) {
+        const char* modes[]={"Off","Motion vectors","Raw depth","Edge rejection confidence","Passthrough + green marker"};
+        ImGui::Combo("Visualization",&diagnostic,modes,IM_ARRAYSIZE(modes));
+        changed |= ImGui::SliderFloat("Depth rejection",&depth_reject,0,200,"%.0f%%");
+        changed |= ImGui::SliderFloat("Velocity rejection",&velocity_reject,0,200,"%.0f%%");
+        changed |= ImGui::SliderFloat("Color rejection",&color_reject,0,200,"%.0f%%");
+        changed |= ImGui::SliderFloat("Edge protection",&edge_protect,0,100,"%.0f%%");
+        changed |= ImGui::SliderFloat("Velocity X scale",&scale_x,-4,4,"%.2f");
+        changed |= ImGui::SliderFloat("Velocity Y scale",&scale_y,-4,4,"%.2f");
+        ImGui::TextWrapped("100% = original rejection. 0% disables that test; values above 100% tighten it.");
+        if(ImGui::Button("Reset blur diagnostics")) {
+            diagnostic=0;depth_reject=velocity_reject=color_reject=edge_protect=100;scale_x=scale_y=1;max_travel=24;changed=true;
+        }
+        auto it=runtime?states.find(runtime->get_device()):states.end();
+        if(it!=states.end()) {
+            auto& st=it->second;
+            ImGui::Separator();
+            ImGui::Text("Last frame replacement: %s",st.last_drawn?"executed":"not executed");
+            ImGui::Text("Scene %u x %u | vectors %u x %u | depth %u x %u",st.width,st.height,st.motion.width,st.motion.height,st.depth.width,st.depth.height);
+            ImGui::Text("Producers: %llu | snapshots: %llu",static_cast<unsigned long long>(st.producers),static_cast<unsigned long long>(st.captures));
+            ImGui::Text("Replacements: %llu | skipped consumers: %llu",static_cast<unsigned long long>(st.draws),static_cast<unsigned long long>(st.skips));
+            if(ImGui::Button("Capture next frame to ReShade.log"))st.trace_pending=true;
+            ImGui::Text("Trace: %s | last capture: %u records",st.trace_pending?"queued":st.trace?"capturing":"idle",st.last_trace_count);
+        } else ImGui::TextUnformatted("Waiting for native Dunia rendering.");
+        ImGui::TextWrapped("Trace records up to 160 candidate fullscreen passes; no GPU readback. Bloom, fog and AO are not yet hooked.");
+    }
+    if(changed)markEdited();
+    if(ImGui::Button("Save settings now"))save();
+    ImGui::TextUnformatted(dirty?"Settings pending autosave":"Settings saved");
+    ImGui::TextWrapped("F5 Rockport | F6 trace | F7 blur | F8 vectors | F9/F10 shutter | Shift+F9/F10 Rockport strength");
 }
 }
 extern "C" __declspec(dllexport) const char* NAME="FarCry VectorMB";
@@ -262,6 +339,10 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         scale_y=readFloat(L"VelocityScaleY",1,-4,4);max_travel=readFloat(L"MaxTravel1080p",24,1,96);
         rockport=GetPrivateProfileIntW(L"VectorMB",L"RockportEnabled",0,ini)!=0;
         rockport_strength=readFloat(L"RockportStrength",65,0,100);
+        saturation=readFloat(L"Saturation",73,0,150);contrast=readFloat(L"Contrast",30,0,100);
+        temperature=readFloat(L"Temperature",-100,-100,100);darkness=readFloat(L"Darkness",0,0,60);
+        depth_reject=readFloat(L"DepthRejection",100,0,200);velocity_reject=readFloat(L"VelocityRejection",100,0,200);
+        color_reject=readFloat(L"ColorRejection",100,0,200);edge_protect=readFloat(L"EdgeProtection",100,0,100);
         reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipeline);
         reshade::register_event<reshade::addon_event::destroy_device>(destroy_device);
@@ -269,6 +350,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         reshade::register_event<reshade::addon_event::draw>(draw);
         reshade::register_event<reshade::addon_event::draw_indexed>(draw_indexed);
         reshade::register_event<reshade::addon_event::present>(present);
-    } else if(reason==DLL_PROCESS_DETACH)reshade::unregister_addon(module);
+        reshade::register_overlay("FarCry Enhanced",overlay);
+    } else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FarCry Enhanced",overlay);reshade::unregister_addon(module);}
     return TRUE;
 }
