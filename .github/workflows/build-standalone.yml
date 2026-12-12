@@ -45,9 +45,9 @@ jobs:
           New-Item -ItemType Directory -Force stage/bin | Out-Null
           Copy-Item standalone/FarCry-VectorMB.addon64,standalone/FarCry-VectorMB.ini stage/bin/
           Copy-Item standalone/README.md,LICENSE.md stage/
-          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.3.2.zip
+          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.3.3.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry-VectorMB-Standalone-v0.3.2
-          path: FarCry-VectorMB-Standalone-v0.3.2.zip
+          name: FarCry-VectorMB-Standalone-v0.3.3
+          path: FarCry-VectorMB-Standalone-v0.3.3.zip
           if-no-files-found: error

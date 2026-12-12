@@ -25,6 +25,8 @@ struct Snapshot {
 };
 struct State {
     std::unordered_map<uint64_t,uint32_t> hashes;
+    struct Bound { uint32_t ps=0,cs=0; };
+    std::unordered_map<ra::command_list*,Bound> bound;
     ComPtr<ID3D11ShaderResourceView> producer_depth;
     ComPtr<ID3D11Resource> producer_motion, taa_target;
     Snapshot motion, depth;
@@ -42,6 +44,9 @@ struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} };
 bool enabled=true,no_sharpen=true;
 int diagnostic=0; // session only: 0 off, 1 motion, 2 depth, 3 rejection, 4 passthrough marker
 bool dirty=false; ULONGLONG edited_at=0;
+bool gui_enabled=true,gui_registered=false,trace_requested=false;
+struct GuiStats { bool valid=false,last_drawn=false,trace=false,trace_pending=false; UINT width=0,height=0,mw=0,mh=0,dw=0,dh=0,last_trace=0; uint64_t producers=0,captures=0,draws=0,skips=0; };
+GuiStats gui_stats;
 float shutter=50,scale_x=1,scale_y=1,max_travel=24;
 bool rockport=false;
 float rockport_strength=65;
@@ -96,7 +101,23 @@ void init_pipeline(ra::device* d,ra::pipeline_layout,uint32_t n,const ra::pipeli
 void destroy_pipeline(ra::device* d,ra::pipeline p) {
     std::lock_guard lock(mutex);auto it=states.find(d);if(it!=states.end())it->second.hashes.erase(p.handle);
 }
-void destroy_device(ra::device* d) { std::lock_guard lock(mutex);states.erase(d); }
+void destroy_device(ra::device* d) { std::lock_guard lock(mutex);states.erase(d);gui_stats={}; }
+void destroy_command_list(ra::command_list* cl) {
+    std::lock_guard lock(mutex);
+    for(auto& pair:states)pair.second.bound.erase(cl);
+}
+void bind_pipeline(ra::command_list* cl,ra::pipeline_stage stages,ra::pipeline p) {
+    if(busy||cl->get_device()->get_api()!=ra::device_api::d3d11)return;
+    const uint32_t mask=static_cast<uint32_t>(stages);
+    const bool pixel=(mask&static_cast<uint32_t>(ra::pipeline_stage::pixel_shader))!=0;
+    const bool compute=(mask&static_cast<uint32_t>(ra::pipeline_stage::compute_shader))!=0;
+    if(!pixel&&!compute)return;
+    std::lock_guard lock(mutex);
+    auto it=states.find(cl->get_device());if(it==states.end())return;
+    auto& st=it->second;auto found=st.hashes.find(p.handle);
+    const uint32_t h=found==st.hashes.end()?0:found->second;
+    auto& b=st.bound[cl];if(pixel)b.ps=h;if(compute)b.cs=h;
+}
 ID3D11DeviceContext* context(ra::command_list* c) {
     if(c->get_device()->get_api()!=ra::device_api::d3d11) return nullptr;
     auto* ctx=reinterpret_cast<ID3D11DeviceContext*>(c->get_native());
@@ -131,9 +152,11 @@ bool copy(ID3D11DeviceContext* ctx,ID3D11ShaderResourceView* srv,DXGI_FORMAT fmt
     ctx->CopyResource(out.texture.Get(),src.Get());return true;
 }
 bool dispatch(ra::command_list* cl,uint32_t,uint32_t,uint32_t) {
-    if(busy)return false;auto* ctx=context(cl);if(!ctx)return false;
+    if(busy)return false;
     std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
-    auto& s=it->second;
+    auto& s=it->second;auto bound=s.bound.find(cl);
+    if(bound==s.bound.end()||bound->second.cs!=MV)return false;
+    auto* ctx=context(cl);if(!ctx)return false;
     ComPtr<ID3D11ComputeShader> cs;ctx->CSGetShader(cs.GetAddressOf(),nullptr,nullptr);
     if(hash(s,cs.Get())!=MV)return false;
     s.producer_depth.Reset();s.producer_motion.Reset();++s.producers;
@@ -170,9 +193,14 @@ void trace_draw(State& s,ID3D11DeviceContext* ctx,uint32_t h,UINT count,bool ind
     if(used>0)log(msg);
 }
 bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,UINT firstinst,bool indexed) {
-    if(busy||instances!=1)return false;auto* ctx=context(cl);if(!ctx)return false;
+    if(busy||instances!=1)return false;
     std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
     auto& s=it->second;if(s.done&&!s.trace)return false;
+    auto bound=s.bound.find(cl);if(bound==s.bound.end())return false;
+    const uint32_t candidate=bound->second.ps;
+    if(candidate!=TAA&&candidate!=ADS&&candidate!=SHARP&&(!s.trace||!candidate||count<3||count>6))return false;
+    // Do not query native D3D state on ordinary UI or unrelated draw calls.
+    auto* ctx=context(cl);if(!ctx)return false;
     ComPtr<ID3D11PixelShader> original;ctx->PSGetShader(original.GetAddressOf(),nullptr,nullptr);
     const auto h=hash(s,original.Get());
     Guard guard;
@@ -252,6 +280,7 @@ void present(ra::command_queue* q,ra::swapchain*,const ra::rect*,const ra::rect*
         char m[128];sprintf_s(m,"[DuniaTrace] END frame=%llu records=%u (limit=160)",s.frames,s.trace_count);log(m);
         s.last_trace_count=s.trace_count;s.trace=false;
     }
+    if(trace_requested){trace_requested=false;s.trace_pending=true;}
     if(s.trace_pending){s.trace_pending=false;s.trace=true;s.trace_count=0;log("[DuniaTrace] BEGIN next frame: fullscreen candidate passes, max 160 records");}
     if(dirty&&GetTickCount64()-edited_at>=500)save();
     DWORD foreground=0;GetWindowThreadProcessId(GetForegroundWindow(),&foreground);
@@ -266,64 +295,88 @@ void present(ra::command_queue* q,ra::swapchain*,const ra::rect*,const ra::rect*
         if(key(5,VK_F6)){s.trace=true;s.trace_count=0;log("[DuniaTrace] BEGIN next frame: fullscreen candidate passes, max 160 records");}
         if(change){save();char m[192];sprintf_s(m,"[FarCry VectorMB] enabled=%d debug=%d shutter=%.0f%% Rockport=%d strength=%.0f%%",enabled,diagnostic,shutter,rockport,rockport_strength);log(m);}
     }
+    gui_stats={true,s.last_drawn,s.trace,s.trace_pending,s.width,s.height,s.motion.width,s.motion.height,s.depth.width,s.depth.height,s.last_trace_count,s.producers,s.captures,s.draws,s.skips};
     if(++s.frames%300==0){char m[256];sprintf_s(m,"[FarCry VectorMB] frame=%llu producer=%llu snapshots=%llu drawn=%llu skipped=%llu shutter=%.0f%%",
         s.frames,s.producers,s.captures,s.draws,s.skips,shutter);log(m);}
 }
-void overlay(ra::effect_runtime* runtime) {
-    std::lock_guard lock(mutex);
-    bool changed=false;
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.2");
-    ImGui::TextWrapped("Standalone D3D11. Native TAA / SDR / 100% scale recommended.");
+// UI callback never touches a runtime, native D3D device, GPU object, or live State.
+// Snapshot under lock, release before ImGui, publish scalar edits after UI returns.
+void overlay(ra::effect_runtime*) {
+    if(!imgui_function_table_instance())return;
+    static bool first=true;
+    if(first){first=false;log("[FarCry GUI] Settings callback entered");}
+    bool en,ns,rp,pending; int mode;
+    float sh,mt,rs,sa,co,te,da,dr,vr,cr,ep,sx,sy;
+    GuiStats stats;
+    {
+        std::lock_guard lock(mutex);
+        en=enabled;ns=no_sharpen;rp=rockport;mode=diagnostic;
+        sh=shutter;mt=max_travel;rs=rockport_strength;sa=saturation;co=contrast;te=temperature;da=darkness;
+        dr=depth_reject;vr=velocity_reject;cr=color_reject;ep=edge_protect;sx=scale_x;sy=scale_y;
+        stats=gui_stats;pending=trace_requested;
+    }
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.3");
+    ImGui::TextUnformatted("Native TAA / SDR / 100% render scale");
+    bool changed=false,diag_changed=false,request=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
-        changed |= ImGui::Checkbox("Enable Vector Motion Blur",&enabled);
-        changed |= ImGui::SliderFloat("Shutter Speed",&shutter,0,100,"%.0f%%");
-        changed |= ImGui::SliderFloat("Maximum travel at 1080p",&max_travel,1,96,"%.0f px");
-        ImGui::TextUnformatted("32 candidate taps; travel cap scales with shutter.");
-        changed |= ImGui::Checkbox("Bypass temporal sharpening when effects are off",&no_sharpen);
-        ImGui::TextWrapped("Active blur or grading replaces the temporal sharpening pass.");
+        changed|=ImGui::Checkbox("Enable Vector Motion Blur",&en);
+        changed|=ImGui::SliderFloat("Shutter Speed",&sh,0,100,"%.0f%%");
+        changed|=ImGui::SliderFloat("Maximum travel at 1080p",&mt,1,96,"%.0f px");
+        changed|=ImGui::Checkbox("Bypass sharpening when effects are off",&ns);
+        ImGui::TextUnformatted("32 candidate taps");
     }
     if(ImGui::CollapsingHeader("Rockport | Hope County",ImGuiTreeNodeFlags_DefaultOpen)) {
-        changed |= ImGui::Checkbox("Enable Rockport atmosphere",&rockport);
-        changed |= ImGui::SliderFloat("Rockport intensity",&rockport_strength,0,100,"%.0f%%");
-        changed |= ImGui::SliderFloat("Saturation",&saturation,0,150,"%.0f%%");
-        changed |= ImGui::SliderFloat("Contrast",&contrast,0,100,"%.0f%%");
-        changed |= ImGui::SliderFloat("Color temperature",&temperature,-100,100,"%.0f");
-        changed |= ImGui::SliderFloat("Darkness",&darkness,0,60,"%.0f%%");
-        ImGui::TextWrapped("Negative temperature cools shadows. Darkness is a midtone curve, not native exposure.");
-        if(ImGui::Button("Reset Rockport controls")) {
-            rockport_strength=65;saturation=73;contrast=30;temperature=-100;darkness=0;changed=true;
-        }
+        changed|=ImGui::Checkbox("Enable Rockport atmosphere",&rp);
+        changed|=ImGui::SliderFloat("Rockport intensity",&rs,0,100,"%.0f%%");
+        changed|=ImGui::SliderFloat("Saturation",&sa,0,150,"%.0f%%");
+        changed|=ImGui::SliderFloat("Contrast",&co,0,100,"%.0f%%");
+        changed|=ImGui::SliderFloat("Color temperature",&te,-100,100,"%.0f");
+        changed|=ImGui::SliderFloat("Darkness",&da,0,60,"%.0f%%");
+        if(ImGui::Button("Reset Rockport controls")){rs=65;sa=73;co=30;te=-100;da=0;changed=true;}
     }
-    if(ImGui::CollapsingHeader("Diagnostics / rejection",ImGuiTreeNodeFlags_DefaultOpen)) {
-        const char* modes[]={"Off","Motion vectors","Raw depth","Edge rejection confidence","Passthrough + green marker"};
-        ImGui::Combo("Visualization",&diagnostic,modes,IM_ARRAYSIZE(modes));
-        changed |= ImGui::SliderFloat("Depth rejection",&depth_reject,0,200,"%.0f%%");
-        changed |= ImGui::SliderFloat("Velocity rejection",&velocity_reject,0,200,"%.0f%%");
-        changed |= ImGui::SliderFloat("Color rejection",&color_reject,0,200,"%.0f%%");
-        changed |= ImGui::SliderFloat("Edge protection",&edge_protect,0,100,"%.0f%%");
-        changed |= ImGui::SliderFloat("Velocity X scale",&scale_x,-4,4,"%.2f");
-        changed |= ImGui::SliderFloat("Velocity Y scale",&scale_y,-4,4,"%.2f");
-        ImGui::TextWrapped("100% = original rejection. 0% disables that test; values above 100% tighten it.");
-        if(ImGui::Button("Reset blur diagnostics")) {
-            diagnostic=0;depth_reject=velocity_reject=color_reject=edge_protect=100;scale_x=scale_y=1;max_travel=24;changed=true;
-        }
-        auto it=runtime?states.find(runtime->get_device()):states.end();
-        if(it!=states.end()) {
-            auto& st=it->second;
-            ImGui::Separator();
-            ImGui::Text("Last frame replacement: %s",st.last_drawn?"executed":"not executed");
-            ImGui::Text("Scene %u x %u | vectors %u x %u | depth %u x %u",st.width,st.height,st.motion.width,st.motion.height,st.depth.width,st.depth.height);
-            ImGui::Text("Producers: %llu | snapshots: %llu",static_cast<unsigned long long>(st.producers),static_cast<unsigned long long>(st.captures));
-            ImGui::Text("Replacements: %llu | skipped consumers: %llu",static_cast<unsigned long long>(st.draws),static_cast<unsigned long long>(st.skips));
-            if(ImGui::Button("Capture next frame to ReShade.log"))st.trace_pending=true;
-            ImGui::Text("Trace: %s | last capture: %u records",st.trace_pending?"queued":st.trace?"capturing":"idle",st.last_trace_count);
-        } else ImGui::TextUnformatted("Waiting for native Dunia rendering.");
-        ImGui::TextWrapped("Trace records up to 160 candidate fullscreen passes; no GPU readback. Bloom, fog and AO are not yet hooked.");
+    if(ImGui::CollapsingHeader("Diagnostics / rejection")) {
+        // Simple radio buttons instead of combo or varargs widgets.
+        ImGui::TextUnformatted("Visualization");
+        diag_changed|=ImGui::RadioButton("Off",&mode,0);
+        diag_changed|=ImGui::RadioButton("Motion vectors",&mode,1);
+        diag_changed|=ImGui::RadioButton("Raw depth",&mode,2);
+        diag_changed|=ImGui::RadioButton("Edge rejection confidence",&mode,3);
+        diag_changed|=ImGui::RadioButton("Passthrough + green marker",&mode,4);
+        changed|=ImGui::SliderFloat("Depth rejection",&dr,0,200,"%.0f%%");
+        changed|=ImGui::SliderFloat("Velocity rejection",&vr,0,200,"%.0f%%");
+        changed|=ImGui::SliderFloat("Color rejection",&cr,0,200,"%.0f%%");
+        changed|=ImGui::SliderFloat("Edge protection",&ep,0,100,"%.0f%%");
+        changed|=ImGui::SliderFloat("Velocity X scale",&sx,-4,4,"%.2f");
+        changed|=ImGui::SliderFloat("Velocity Y scale",&sy,-4,4,"%.2f");
+        if(ImGui::Button("Reset blur diagnostics")){mode=0;dr=vr=cr=ep=100;sx=sy=1;mt=24;changed=diag_changed=true;}
+        if(stats.valid) {
+            char buf[256];
+            sprintf_s(buf,"Last frame replacement: %s",stats.last_drawn?"executed":"not executed");ImGui::TextUnformatted(buf);
+            sprintf_s(buf,"Scene %u x %u | vectors %u x %u | depth %u x %u",stats.width,stats.height,stats.mw,stats.mh,stats.dw,stats.dh);ImGui::TextUnformatted(buf);
+            sprintf_s(buf,"Producers: %llu | snapshots: %llu",stats.producers,stats.captures);ImGui::TextUnformatted(buf);
+            sprintf_s(buf,"Replacements: %llu | skipped: %llu",stats.draws,stats.skips);ImGui::TextUnformatted(buf);
+            if(ImGui::Button("Capture next frame to ReShade.log"))request=true;
+            sprintf_s(buf,"Trace: %s | last capture: %u records",pending||stats.trace_pending?"queued":stats.trace?"capturing":"idle",stats.last_trace);ImGui::TextUnformatted(buf);
+        }else ImGui::TextUnformatted("Waiting for native Dunia rendering.");
     }
-    if(changed)markEdited();
-    if(ImGui::Button("Save settings now"))save();
-    ImGui::TextUnformatted(dirty?"Settings pending autosave":"Settings saved");
-    ImGui::TextWrapped("F5 Rockport | F6 trace | F7 blur | F8 vectors | F9/F10 shutter | Shift+F9/F10 Rockport strength");
+    if(ImGui::Button("Save settings now"))save_now=true;
+    ImGui::TextUnformatted("F5 Rockport | F6 trace | F7 blur | F8 vectors");
+    ImGui::TextUnformatted("F9/F10 shutter | Shift+F9/F10 Rockport");
+    {
+        std::lock_guard lock(mutex);
+        if(changed){
+            enabled=en;no_sharpen=ns;rockport=rp;shutter=sh;max_travel=mt;
+            rockport_strength=rs;saturation=sa;contrast=co;temperature=te;darkness=da;
+            depth_reject=dr;velocity_reject=vr;color_reject=cr;edge_protect=ep;scale_x=sx;scale_y=sy;
+            markEdited();
+        }
+        if(diag_changed)diagnostic=mode;
+        if(request)trace_requested=true;
+        // Disk writes are deferred to present, outside the ImGui callback.
+        if(save_now){dirty=true;edited_at=0;}
+    }
+    static bool complete=false;
+    if(!complete){complete=true;log("[FarCry GUI] First settings callback completed");}
 }
 }
 extern "C" __declspec(dllexport) const char* NAME="FarCry VectorMB";
@@ -333,6 +386,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         if(!reshade::register_addon(module))return FALSE;
         GetModuleFileNameW(module,ini,MAX_PATH);
         if(auto* end=wcsrchr(ini,L'\\'))wcscpy_s(end+1,MAX_PATH-(end+1-ini),L"FarCry-VectorMB.ini");
+        gui_enabled=GetPrivateProfileIntW(L"VectorMB",L"EnableGUI",1,ini)!=0;
         enabled=GetPrivateProfileIntW(L"VectorMB",L"Enabled",1,ini)!=0;
         no_sharpen=GetPrivateProfileIntW(L"VectorMB",L"DisableSharpening",1,ini)!=0;
         shutter=readFloat(L"ShutterSpeed",50,0,100);scale_x=readFloat(L"VelocityScaleX",1,-4,4);
@@ -346,11 +400,14 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipeline);
         reshade::register_event<reshade::addon_event::destroy_device>(destroy_device);
+        reshade::register_event<reshade::addon_event::destroy_command_list>(destroy_command_list);
+        reshade::register_event<reshade::addon_event::bind_pipeline>(bind_pipeline);
         reshade::register_event<reshade::addon_event::dispatch>(dispatch);
         reshade::register_event<reshade::addon_event::draw>(draw);
         reshade::register_event<reshade::addon_event::draw_indexed>(draw_indexed);
         reshade::register_event<reshade::addon_event::present>(present);
-        reshade::register_overlay("FarCry Enhanced",overlay);
-    } else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("FarCry Enhanced",overlay);reshade::unregister_addon(module);}
+        if(gui_enabled){reshade::register_overlay(nullptr,overlay);gui_registered=true;}
+        log(gui_registered?"[FarCry GUI] Settings overlay registered":"[FarCry GUI] Disabled by INI; hotkeys remain available");
+    } else if(reason==DLL_PROCESS_DETACH){if(gui_registered)reshade::unregister_overlay(nullptr,overlay);reshade::unregister_addon(module);}
     return TRUE;
 }
