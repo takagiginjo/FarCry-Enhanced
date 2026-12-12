@@ -13,6 +13,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cmath>
+#include <vector>
+#include <string>
+#include <unordered_set>
+#include <filesystem>
+#include <fstream>
 #include "VectorMBBytecode.h"
 using Microsoft::WRL::ComPtr;
 namespace ra=reshade::api;
@@ -36,6 +41,9 @@ struct State {
     bool ready=false,done=false;
     bool trace=false, trace_pending=false, last_drawn=false; UINT trace_count=0,last_trace_count=0;
     uint64_t frames=0, producers=0, captures=0, draws=0, skips=0;
+    bool dump_all=false;
+    std::unordered_set<uint64_t> trace_shaders;
+    std::vector<std::string> trace_lines;
 };
 std::recursive_mutex mutex;
 std::unordered_map<ra::device*,State> states;
@@ -44,7 +52,32 @@ struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} };
 bool enabled=true,no_sharpen=true;
 int diagnostic=0; // session only: 0 off, 1 motion, 2 depth, 3 rejection, 4 passthrough marker
 bool dirty=false; ULONGLONG edited_at=0;
-bool gui_enabled=true,gui_registered=false,trace_requested=false;
+bool gui_enabled=true,gui_registered=false,trace_requested=false,full_requested=false;
+struct ShaderBytes { std::vector<unsigned char> code; };
+std::unordered_map<uint64_t,ShaderBytes> shader_cache;
+size_t cached_bytes=0;uint64_t cache_misses=0;
+constexpr size_t cache_limit=64ull*1024*1024, count_limit=8192;
+constexpr uint64_t shader_key(unsigned stage,uint32_t h){return (uint64_t(stage)<<32)|h;}
+const char* stage_name(unsigned stage){switch(stage){case 1:return "ps";case 2:return "cs";case 3:return "vs";case 4:return "gs";case 5:return "hs";case 6:return "ds";default:return "unknown";}}
+unsigned shader_stage(ra::pipeline_subobject_type t){
+    switch(t){case ra::pipeline_subobject_type::pixel_shader:return 1;
+    case ra::pipeline_subobject_type::compute_shader:return 2;
+    case ra::pipeline_subobject_type::vertex_shader:return 3;
+    case ra::pipeline_subobject_type::geometry_shader:return 4;
+    case ra::pipeline_subobject_type::hull_shader:return 5;
+    case ra::pipeline_subobject_type::domain_shader:return 6;
+    default:return 0;}
+}
+bool priority_shader(unsigned stage,uint32_t h){
+    if(stage==2)return h==MV;
+    if(stage!=1)return false;
+    switch(h){case TAA:case ADS:case SHARP:case 0xB6F50FCC:case 0xDDF90E9D:
+    case 0xB3A0DB27:case 0xFA1DB6EB:case 0x0E96B0E3:case 0xF33D465D:
+    case 0xEFFB79F3:case 0x0CABDEC7:case 0x18AEF75C:case 0x94831F7C:
+    case 0x81D855F0:case 0xE5DF6085:case 0x3D61F4EA:case 0x077F3E8E:return true;
+    default:return false;}
+}
+size_t last_dump_count=0,last_dump_missing=0;
 struct GuiStats { bool valid=false,last_drawn=false,trace=false,trace_pending=false; UINT width=0,height=0,mw=0,mh=0,dw=0,dh=0,last_trace=0; uint64_t producers=0,captures=0,draws=0,skips=0; };
 GuiStats gui_stats;
 float shutter=50,scale_x=1,scale_y=1,max_travel=24;
@@ -88,14 +121,26 @@ uint32_t crc(const void* data,size_t n) {
 void init_pipeline(ra::device* d,ra::pipeline_layout,uint32_t n,const ra::pipeline_subobject* so,ra::pipeline p) {
     if(busy||d->get_api()!=ra::device_api::d3d11) return;
     for(uint32_t i=0;i<n;++i) {
-        if(so[i].type!=ra::pipeline_subobject_type::pixel_shader&&so[i].type!=ra::pipeline_subobject_type::compute_shader) continue;
+        const unsigned stage=shader_stage(so[i].type);
+        if(!stage)continue;
         if(!so[i].count||!so[i].data) continue;
         auto& sh=*static_cast<const ra::shader_desc*>(so[i].data);
         if(!sh.code||!sh.code_size) continue;
         auto h=crc(sh.code,sh.code_size);
-        if(so[i].type==ra::pipeline_subobject_type::pixel_shader||h==MV) {
-            std::lock_guard lock(mutex);states[d].hashes[p.handle]=h;
-        }
+        std::lock_guard lock(mutex);
+        if(stage==1||stage==2)states[d].hashes[p.handle]=h;
+        const uint64_t k=shader_key(stage,h);
+        if(shader_cache.find(k)!=shader_cache.end())continue;
+        // Reserve capacity for the known temporal and atmosphere shaders.
+        const size_t reserve=priority_shader(stage,h)?0:4ull*1024*1024;
+        if(sh.code_size>1024*1024||cached_bytes+sh.code_size>cache_limit-reserve||
+            shader_cache.size()>=count_limit-(reserve?64:0)){++cache_misses;continue;}
+        const auto* bytes=static_cast<const unsigned char*>(sh.code);
+        if(sh.code_size<4||memcmp(bytes,"DXBC",4)!=0)continue;
+        try {
+            ShaderBytes entry;entry.code.assign(bytes,bytes+sh.code_size);
+            shader_cache.emplace(k,std::move(entry));cached_bytes+=sh.code_size;
+        }catch(...){++cache_misses;}
     }
 }
 void destroy_pipeline(ra::device* d,ra::pipeline p) {
@@ -151,21 +196,39 @@ bool copy(ID3D11DeviceContext* ctx,ID3D11ShaderResourceView* srv,DXGI_FORMAT fmt
     }
     ctx->CopyResource(out.texture.Get(),src.Get());return true;
 }
-bool dispatch(ra::command_list* cl,uint32_t,uint32_t,uint32_t) {
+void trace_compute(State& s,ID3D11DeviceContext* ctx,uint32_t h,uint32_t x,uint32_t y,uint32_t z) {
+    if(!s.trace||!h||s.trace_count>=160)return;
+    s.trace_shaders.insert(shader_key(2,h));
+    char msg[1024];int used=sprintf_s(msg,"[DuniaTrace] frame=%llu seq=%u CS=%08X groups=%u,%u,%u",s.frames,++s.trace_count,h,x,y,z);
+    ID3D11ShaderResourceView* srvs[4]{};ID3D11UnorderedAccessView* uavs[4]{};
+    ctx->CSGetShaderResources(0,4,srvs);ctx->CSGetUnorderedAccessViews(0,4,uavs);
+    for(unsigned i=0;i<8;++i){
+        ComPtr<ID3D11Resource> res;unsigned fmt=0;
+        if(i<4){ComPtr<ID3D11ShaderResourceView> v;v.Attach(srvs[i]);if(v){v->GetResource(res.GetAddressOf());D3D11_SHADER_RESOURCE_VIEW_DESC d{};v->GetDesc(&d);fmt=d.Format;}}
+        else {ComPtr<ID3D11UnorderedAccessView> v;v.Attach(uavs[i-4]);if(v){v->GetResource(res.GetAddressOf());D3D11_UNORDERED_ACCESS_VIEW_DESC d{};v->GetDesc(&d);fmt=d.Format;}}
+        D3D11_TEXTURE2D_DESC td{};
+        if(texture(res.Get(),td)&&used>0&&used<850){int a=sprintf_s(msg+used,sizeof(msg)-used," %c%u=%p %ux%u fmt=%u",i<4?'t':'u',i%4,static_cast<void*>(res.Get()),td.Width,td.Height,fmt);if(a>0)used+=a;}
+    }
+    if(used>0){log(msg);s.trace_lines.emplace_back(msg);}
+}
+bool dispatch(ra::command_list* cl,uint32_t x,uint32_t y,uint32_t z) {
     if(busy)return false;
     std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
     auto& s=it->second;auto bound=s.bound.find(cl);
-    if(bound==s.bound.end()||bound->second.cs!=MV)return false;
+    if(bound==s.bound.end()||(!s.trace&&bound->second.cs!=MV)||!bound->second.cs)return false;
     auto* ctx=context(cl);if(!ctx)return false;
     ComPtr<ID3D11ComputeShader> cs;ctx->CSGetShader(cs.GetAddressOf(),nullptr,nullptr);
-    if(hash(s,cs.Get())!=MV)return false;
+    const auto h=hash(s,cs.Get());
+    Guard guard;
+    trace_compute(s,ctx,h,x,y,z);
+    if(h!=MV)return false;
     s.producer_depth.Reset();s.producer_motion.Reset();++s.producers;
     ComPtr<ID3D11UnorderedAccessView> u;ctx->CSGetShaderResources(0,1,s.producer_depth.GetAddressOf());
     ctx->CSGetUnorderedAccessViews(0,1,u.GetAddressOf());
     if(u)u->GetResource(s.producer_motion.GetAddressOf());
     return false; // Never replace or interfere with native MV generation.
 }
-// Bounded, on-demand GPU pass metadata only. No staging/readback or shader dumping.
+// Bounded, on-demand GPU pass metadata and original CPU-side DXBC identifiers. No GPU readback.
 void trace_draw(State& s,ID3D11DeviceContext* ctx,uint32_t h,UINT count,bool indexed) {
     if(!s.trace||!h||s.trace_count>=160||count>6||count<3)return;
     ComPtr<ID3D11RenderTargetView> rtv;ComPtr<ID3D11DepthStencilView> dsv;
@@ -190,7 +253,7 @@ void trace_draw(State& s,ID3D11DeviceContext* ctx,uint32_t h,UINT count,bool ind
             if(added>0)used+=added;
         }
     }
-    if(used>0)log(msg);
+    if(used>0){log(msg);s.trace_lines.emplace_back(msg);s.trace_shaders.insert(shader_key(1,h));}
 }
 bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,UINT firstinst,bool indexed) {
     if(busy||instances!=1)return false;
@@ -272,16 +335,49 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
 }
 bool draw(ra::command_list* c,uint32_t n,uint32_t i,uint32_t f,uint32_t fi){return process(c,n,i,f,0,fi,false);}
 bool draw_indexed(ra::command_list* c,uint32_t n,uint32_t i,uint32_t f,int32_t b,uint32_t fi){return process(c,n,i,f,b,fi,true);}
+void begin_trace(State& s,bool all) {
+    s.trace=true;s.trace_count=0;s.dump_all=all;s.trace_lines.clear();s.trace_shaders.clear();
+    log("[DuniaTrace] BEGIN next frame: PS/CS metadata and DXBC capture, max 160 records");
+}
+void dump_shaders(State& s) {
+    namespace fs=std::filesystem;
+    try {
+        const auto folder=fs::path(ini).parent_path()/L"DuniaShaderDumps"/
+            (L"capture_"+std::to_wstring(GetCurrentProcessId())+L"_"+std::to_wstring(GetTickCount64())+L"_frame_"+std::to_wstring(s.frames));
+        fs::create_directories(folder);
+        std::ofstream manifest(folder/"manifest.txt"),trace(folder/"passes.txt");
+        if(!manifest||!trace){log("[DuniaDump] Cannot create manifest or pass trace");return;}
+        manifest<<"FarCry Enhanced v0.3.4\nFrame "<<s.frames<<"\nMode "<<(s.dump_all?"all cached":"observed + priority")<<"\nCached "<<shader_cache.size()<<" shaders, "<<cached_bytes<<" bytes; skipped cache insertions "<<cache_misses<<"\n";
+        for(const auto& l:s.trace_lines)trace<<l<<"\n";
+        auto wanted=s.trace_shaders;
+        wanted.insert(shader_key(2,MV));wanted.insert(shader_key(1,TAA));wanted.insert(shader_key(1,ADS));wanted.insert(shader_key(1,SHARP));
+        for(const auto& pair:shader_cache){
+            unsigned stage=unsigned(pair.first>>32);uint32_t h=uint32_t(pair.first);
+            if(s.dump_all||priority_shader(stage,h))wanted.insert(pair.first);
+        }
+        size_t written=0,missing=0;
+        for(uint64_t k:wanted) {
+            char name[64];sprintf_s(name,"%s_%08X.dxbc",stage_name(unsigned(k>>32)),uint32_t(k));
+            auto it=shader_cache.find(k);
+            if(it==shader_cache.end()){manifest<<"MISSING "<<name<<"\n";++missing;continue;}
+            std::ofstream out(folder/name,std::ios::binary);
+            auto& bytes=it->second.code;out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());out.close();
+            if(out){manifest<<name<<" "<<bytes.size()<<" bytes\n";++written;}else{manifest<<"WRITE_FAILED "<<name<<"\n";++missing;}
+        }
+        last_dump_count=written;last_dump_missing=missing;
+        char msg[256];sprintf_s(msg,"[DuniaDump] Wrote %zu DXBC files, %zu missing/failed; see bin/DuniaShaderDumps (frame=%llu)",written,missing,s.frames);log(msg);
+    }catch(...){log("[DuniaDump] Export failed; check available disk space and folder permissions");}
+}
 void present(ra::command_queue* q,ra::swapchain*,const ra::rect*,const ra::rect*,uint32_t,const ra::rect*) {
     if(q->get_device()->get_api()!=ra::device_api::d3d11)return;
     std::lock_guard lock(mutex);auto it=states.find(q->get_device());if(it==states.end())return;
     auto& s=it->second;s.last_drawn=s.done;s.ready=false;s.done=false;s.taa_target.Reset();s.producer_depth.Reset();s.producer_motion.Reset();
     if(s.trace) {
         char m[128];sprintf_s(m,"[DuniaTrace] END frame=%llu records=%u (limit=160)",s.frames,s.trace_count);log(m);
-        s.last_trace_count=s.trace_count;s.trace=false;
+        s.last_trace_count=s.trace_count;s.trace=false;dump_shaders(s);
     }
     if(trace_requested){trace_requested=false;s.trace_pending=true;}
-    if(s.trace_pending){s.trace_pending=false;s.trace=true;s.trace_count=0;log("[DuniaTrace] BEGIN next frame: fullscreen candidate passes, max 160 records");}
+    if(s.trace_pending){s.trace_pending=false;begin_trace(s,full_requested);full_requested=false;}
     if(dirty&&GetTickCount64()-edited_at>=500)save();
     DWORD foreground=0;GetWindowThreadProcessId(GetForegroundWindow(),&foreground);
     if(foreground==GetCurrentProcessId()) {
@@ -292,7 +388,7 @@ void present(ra::command_queue* q,ra::swapchain*,const ra::rect*,const ra::rect*
         if(key(2,VK_F9)){if(shift)rockport_strength=std::max(0.f,rockport_strength-5);else shutter=std::max(0.f,shutter-5);change=true;}
         if(key(3,VK_F10)){if(shift)rockport_strength=std::min(100.f,rockport_strength+5);else shutter=std::min(100.f,shutter+5);change=true;}
         if(key(4,VK_F5)){rockport=!rockport;change=true;}
-        if(key(5,VK_F6)){s.trace=true;s.trace_count=0;log("[DuniaTrace] BEGIN next frame: fullscreen candidate passes, max 160 records");}
+        if(key(5,VK_F6)&&!s.trace)begin_trace(s,shift);
         if(change){save();char m[192];sprintf_s(m,"[FarCry VectorMB] enabled=%d debug=%d shutter=%.0f%% Rockport=%d strength=%.0f%%",enabled,diagnostic,shutter,rockport,rockport_strength);log(m);}
     }
     gui_stats={true,s.last_drawn,s.trace,s.trace_pending,s.width,s.height,s.motion.width,s.motion.height,s.depth.width,s.depth.height,s.last_trace_count,s.producers,s.captures,s.draws,s.skips};
@@ -306,6 +402,7 @@ void overlay(ra::effect_runtime*) {
     static bool first=true;
     if(first){first=false;log("[FarCry GUI] Settings callback entered");}
     bool en,ns,rp,pending; int mode;
+    size_t cache_count,cache_size,dump_count,dump_missing;
     float sh,mt,rs,sa,co,te,da,dr,vr,cr,ep,sx,sy;
     GuiStats stats;
     {
@@ -314,10 +411,11 @@ void overlay(ra::effect_runtime*) {
         sh=shutter;mt=max_travel;rs=rockport_strength;sa=saturation;co=contrast;te=temperature;da=darkness;
         dr=depth_reject;vr=velocity_reject;cr=color_reject;ep=edge_protect;sx=scale_x;sy=scale_y;
         stats=gui_stats;pending=trace_requested;
+        cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.3");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.4");
     ImGui::TextUnformatted("Native TAA / SDR / 100% render scale");
-    bool changed=false,diag_changed=false,request=false,save_now=false;
+    bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
         changed|=ImGui::Checkbox("Enable Vector Motion Blur",&en);
         changed|=ImGui::SliderFloat("Shutter Speed",&sh,0,100,"%.0f%%");
@@ -355,9 +453,17 @@ void overlay(ra::effect_runtime*) {
             sprintf_s(buf,"Scene %u x %u | vectors %u x %u | depth %u x %u",stats.width,stats.height,stats.mw,stats.mh,stats.dw,stats.dh);ImGui::TextUnformatted(buf);
             sprintf_s(buf,"Producers: %llu | snapshots: %llu",stats.producers,stats.captures);ImGui::TextUnformatted(buf);
             sprintf_s(buf,"Replacements: %llu | skipped: %llu",stats.draws,stats.skips);ImGui::TextUnformatted(buf);
-            if(ImGui::Button("Capture next frame to ReShade.log"))request=true;
+            if(ImGui::Button("Capture next frame + shader DXBC"))request=true;
             sprintf_s(buf,"Trace: %s | last capture: %u records",pending||stats.trace_pending?"queued":stats.trace?"capturing":"idle",stats.last_trace);ImGui::TextUnformatted(buf);
         }else ImGui::TextUnformatted("Waiting for native Dunia rendering.");
+    }
+    if(ImGui::CollapsingHeader("Dunia Shader Laboratory",ImGuiTreeNodeFlags_DefaultOpen)){
+        char buf[256];sprintf_s(buf,"Cached shaders: %zu | %.1f MiB",cache_count,double(cache_size)/1048576.0);ImGui::TextUnformatted(buf);
+        sprintf_s(buf,"Last dump: %zu files | %zu missing/failed",dump_count,dump_missing);ImGui::TextUnformatted(buf);
+        if(ImGui::Button("Capture targeted shaders (F6)"))request=true;
+        if(ImGui::Button("Dump all cached shaders (Shift+F6)"))request=request_all=true;
+        ImGui::TextUnformatted("Output: bin/DuniaShaderDumps");
+        ImGui::TextUnformatted("Run Disassemble-Dunia.cmd after closing the game.");
     }
     if(ImGui::Button("Save settings now"))save_now=true;
     ImGui::TextUnformatted("F5 Rockport | F6 trace | F7 blur | F8 vectors");
@@ -371,7 +477,7 @@ void overlay(ra::effect_runtime*) {
             markEdited();
         }
         if(diag_changed)diagnostic=mode;
-        if(request)trace_requested=true;
+        if(request){trace_requested=true;full_requested=request_all;}
         // Disk writes are deferred to present, outside the ImGui callback.
         if(save_now){dirty=true;edited_at=0;}
     }
