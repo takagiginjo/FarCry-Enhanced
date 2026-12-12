@@ -521,7 +521,7 @@ void overlay(ra::effect_runtime*) {
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.5");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.6");
     ImGui::TextUnformatted("Native TAA / SDR / 100% render scale");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -529,7 +529,7 @@ void overlay(ra::effect_runtime*) {
         changed|=ImGui::SliderFloat("Shutter Speed",&sh,0,100,"%.0f%%");
         changed|=ImGui::SliderFloat("Maximum travel at 1080p",&mt,1,96,"%.0f px");
         changed|=ImGui::Checkbox("Bypass sharpening when effects are off",&ns);
-        ImGui::TextUnformatted("32 candidate taps");
+        ImGui::TextUnformatted("32 continuous subpixel shutter samples");
         changed|=ImGui::Checkbox("Experimental full-resolution native motion",&nm);
         ImGui::TextUnformatted(nm?(full_live?"Full-resolution motion + linear depth active":"Waiting for inputs / legacy motion fallback"):"Legacy half-resolution motion");
     }
@@ -548,7 +548,7 @@ void overlay(ra::effect_runtime*) {
         diag_changed|=ImGui::RadioButton("Off",&mode,0);
         diag_changed|=ImGui::RadioButton("Motion vectors",&mode,1);
         diag_changed|=ImGui::RadioButton("Raw depth",&mode,2);
-        diag_changed|=ImGui::RadioButton("Edge rejection confidence",&mode,3);
+        diag_changed|=ImGui::RadioButton("Accepted shutter coverage",&mode,3);
         diag_changed|=ImGui::RadioButton("Passthrough + green marker",&mode,4);
         changed|=ImGui::SliderFloat("Depth rejection",&dr,0,200,"%.0f%%");
         changed|=ImGui::SliderFloat("Velocity rejection",&vr,0,200,"%.0f%%");

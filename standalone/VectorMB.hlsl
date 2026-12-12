@@ -18,71 +18,134 @@ float2 velocity(float2 uv,uint2 sz) {
 }
 float depthAt(float2 uv,uint2 sz) { if(Native.x>0.5)return Encoded.Load(int3(pixel(uv,sz),0)).z;return Depth.Load(int3(pixel(uv,sz),0)); }
 bool validDepth(float d){return isfinite(d)&&d>=0&&(Native.x>0.5?d>0:d<=1);}
-float confidence(float2 uv,uint2 ms,uint2 ds,float z,float2 v) {
-    float d=depthAt(uv,ds);
-    if(!validDepth(d)) return 0;
-    float dz=abs(d-z)/max(max(abs(d),abs(z)),0.00001);
-    float dw=lerp(1.0,1-smoothstep(0.012,0.035,dz*max(1.0,Reject.x)),saturate(Reject.x));
-    float2 q=velocity(uv,ms);
-    float tol=max(1.25,0.25*max(length(v),length(q)));
-    float vw=lerp(1.0,1-smoothstep(tol*0.5,tol,length(q-v)*max(1.0,Reject.y)),saturate(Reject.y));
-    return dw*vw;
+// Perspective-correct plane metric: reciprocal linear view depth is affine on a
+// projected plane; native device depth already has that property.
+float planeDepth(float z){return Native.x>0.5?rcp(max(z,1e-6)):z;}
+float planeAt(float2 uv,uint2 ds,float fallback){
+    float d=depthAt(uv,ds);return validDepth(d)?planeDepth(d):fallback;
 }
-float4 Blur(float4 pos) {
-    int2 p=int2(pos.xy);
-    float4 center=Scene.Load(int3(p,0));
-    if(Params.w>4.5) {
-        if(abs(pos.x-Params.x*0.5)<24.0 && pos.y>=12.0 && pos.y<24.0) return float4(0,1,0,center.a);
-        return center;
-    }
-    if(Params.w<0.5) return center; // Independent zero-sharpening passthrough.
-    uint mw,mh,dw,dh; Encoded.GetDimensions(mw,mh); Depth.GetDimensions(dw,dh);
-    if(!mw||!mh||!dw||!dh) return center;
-    uint2 ms=uint2(mw,mh),ds=uint2(dw,dh);
-    float2 uv=pos.xy/Params.xy;
-    float2 v=velocity(uv,ms);
-    float speed=length(v);
-    if(!all(isfinite(v))) return center;
-    if(Params.w>1.5 && Params.w<2.5) {
-        float2 q=v/max(Params.y/1080,0.001);
-        return float4(float3(0.5+0.5*clamp(q/16,-1,1),saturate(length(q)/32))*smoothstep(0.2,1,length(q)),center.a);
-    }
-    float z=depthAt(uv,ds);
-    if(!validDepth(z)) return center;
-    if(Params.w>2.5 && Params.w<3.5) {float d=Native.x>0.5?saturate(log2(1+z)/16):z;return float4(d.xxx,center.a);}
-    if(Params.w<3.5 && speed*Params.z<0.65) return center;
-    float2 texel=1.0/float2(ms);
-    float edge=1;
-    edge=min(edge,confidence(uv+float2(texel.x,0),ms,ds,z,v));
-    edge=min(edge,confidence(uv-float2(texel.x,0),ms,ds,z,v));
-    edge=min(edge,confidence(uv+float2(0,texel.y),ms,ds,z,v));
-    edge=min(edge,confidence(uv-float2(0,texel.y),ms,ds,z,v));
-    edge=lerp(1.0,edge,saturate(Reject.w));
-    if(Params.w>3.5) return float4(1-edge,edge,0,center.a);
-    if(edge<0.1) return center;
-    float fade=smoothstep(0.1,0.8,edge);
-    float cap=Extra.z*Params.y/1080;
-    float2 travel=v*min(1,cap/max(speed,0.001))*saturate(Params.z)*fade/Params.xy;
-    float3 sum=center.rgb*4; float total=4;
-    [unroll] for(int side=0;side<2;++side) {
-        [loop] for(int i=1;i<=16;++i) {
-            float t=(side==0?-1:1)*0.5*i/16;
-            float2 q=uv+travel*t;
-            if(any(q<=0)||any(q>=1)) break;
-            int2 qp=pixel(q,uint2(Params.xy));
-            q=(float2(qp)+0.5)/Params.xy;
-            float w=confidence(q,ms,ds,z,v);
-            if(w<0.15) break;
-            float3 tap=Scene.Load(int3(qp,0)).rgb;
-            float3 delta=abs(tap-center.rgb);
-            float3 hi=max(abs(tap),abs(center.rgb));
-            float contrast=max(delta.r,max(delta.g,delta.b))/max(0.12,max(hi.r,max(hi.g,hi.b)));
-            float cw=lerp(1.0,1-smoothstep(0.35,0.85,contrast*max(1.0,Reject.z)),saturate(Reject.z));
-            if(cw<0.08) break;
-            w*=cw*(1-1.5*abs(t)); sum+=tap*w;total+=w;
+float slope(float a,float b,float scale){
+    // Choose a consistent one-sided derivative instead of crossing a silhouette.
+    if(a*b<=0)return 0;
+    return sign(a)*min(min(abs(a),abs(b)),scale*.08);
+}
+float2 depthSlope(float2 uv,uint2 ds,float z){
+    float2 px=1.0/float2(ds);
+    float scale=max(abs(z),1e-6);
+    return float2(slope(z-planeAt(uv-float2(px.x,0),ds,z),planeAt(uv+float2(px.x,0),ds,z)-z,scale),
+                  slope(z-planeAt(uv-float2(0,px.y),ds,z),planeAt(uv+float2(0,px.y),ds,z)-z,scale));
+}
+float depthConfidence(float2 uv,uint2 ds,float z,float2 grad,float2 delta,float edge){
+    float d=depthAt(uv,ds);
+    if(!validDepth(d))return 0;
+    float q=planeDepth(d);
+    float expected=z+dot(grad,delta);
+    // Do not extrapolate a surface across an arbitrarily large depth discontinuity.
+    expected=clamp(expected,z-abs(z)*.65,z+abs(z)*.65);
+    float residual=abs(q-expected)/max(max(abs(expected),abs(q)),1e-6);
+    float strength=Reject.x*(1+.65*edge*saturate(Reject.w));
+    return lerp(1,1-smoothstep(.025,.13,residual*max(1,strength)),saturate(strength));
+}
+float motionConfidence(float2 q,float2 v){
+    if(!all(isfinite(q)))return 0;
+    float a=length(v),b=length(q);
+    // Compare the actual vector direction and scale, not quantized component deltas.
+    // Mild changes in speed on a continuous perspective surface are expected.
+    float unit=max(Params.y/1080,0.001);
+    float diff=length(q-v)/max(max(a,b),3*unit);
+    float weight=1-smoothstep(.28,.95,diff*max(1,Reject.y));
+    return lerp(1,weight,saturate(Reject.y));
+}
+float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float2 grad,float2 centerUV,float edge,float3 fallback){
+    // Manual bilinear sampling avoids dependency on any game sampler state.
+    // Reject individual bilinear contributors across depth boundaries.
+    float2 f=uv*float2(sceneSize)-.5;
+    int2 base=int2(floor(f));float2 t=frac(f);
+    float3 sum=0;float weight=0;
+    [unroll]for(int y=0;y<2;++y){
+        [unroll]for(int x=0;x<2;++x){
+            int2 p=clamp(base+int2(x,y),int2(0,0),int2(sceneSize)-1);
+            float2 puv=(float2(p)+.5)/float2(sceneSize);
+            float w=(x?t.x:1-t.x)*(y?t.y:1-t.y);
+            // Nearest tap already passed the full depth test. Extra subpixel
+            // protection only matters around geometry discontinuities.
+            if(Reject.w>0.001&&Reject.x>0.001&&edge>0.08)
+                w*=depthConfidence(puv,depthSize,plane,grad,(puv-centerUV)*float2(depthSize),edge);
+            sum+=Scene.Load(int3(p,0)).rgb*w;weight+=w;
         }
     }
-    return float4(lerp(center.rgb,sum/total,fade*0.85),center.a);
+    return weight>1e-5?sum/weight:fallback;
+}
+float4 Blur(float4 pos){
+    int2 p=int2(pos.xy);
+    float4 center=Scene.Load(int3(p,0));
+    if(Params.w>4.5){
+        if(abs(pos.x-Params.x*.5)<24&&pos.y>=12&&pos.y<24)return float4(0,1,0,center.a);
+        return center;
+    }
+    if(Params.w<.5)return center;
+    uint mw,mh,dw,dh;Encoded.GetDimensions(mw,mh);Depth.GetDimensions(dw,dh);
+    if(!mw||!mh||!dw||!dh)return center;
+    uint2 ms=uint2(mw,mh),ds=uint2(dw,dh),ss=uint2(Params.xy);
+    float2 uv=pos.xy/Params.xy;
+    float2 v=velocity(uv,ms);
+    if(!all(isfinite(v)))return center;
+    float speed=length(v);
+    if(Params.w>1.5&&Params.w<2.5){
+        float2 q=v/max(Params.y/1080,.001);
+        return float4(float3(.5+.5*clamp(q/16,-1,1),saturate(length(q)/32))*smoothstep(.2,1,length(q)),center.a);
+    }
+    float z=depthAt(uv,ds);
+    if(!validDepth(z))return center;
+    if(Params.w>2.5&&Params.w<3.5){float d=Native.x>.5?saturate(log2(1+z)/16):z;return float4(d.xxx,center.a);}
+    float cap=Extra.z*Params.y/1080;
+    float2 travel=v*min(1,cap/max(speed,.001))*saturate(Params.z);
+    float distance=length(travel);
+    if(distance<.35&&Params.w<3.5)return center;
+    float plane=planeDepth(z);
+    float2 grad=Reject.x>0?depthSlope(uv,ds,plane):float2(0,0);
+    float2 px=1.0/float2(ds);
+    float edge=0;
+    if(Reject.w>0&&Reject.x>0){
+        float scale=max(abs(plane),1e-6);
+        float ex=abs(planeAt(uv+float2(px.x,0),ds,plane)-plane-grad.x)/scale;
+        float ey=abs(planeAt(uv+float2(0,px.y),ds,plane)-plane-grad.y)/scale;
+        float nx=abs(planeAt(uv-float2(px.x,0),ds,plane)-plane+grad.x)/scale;
+        float ny=abs(planeAt(uv-float2(0,px.y),ds,plane)-plane+grad.y)/scale;
+        edge=smoothstep(.025,.15,max(max(ex,ey),max(nx,ny)));
+    }
+    // 32 evenly spaced midpoint samples over a continuous shutter interval.
+    // Do not terminate a side because one sample crosses a different surface.
+    float3 sum=0;float total=0,possible=0;
+    [loop]for(int i=0;i<32;++i){
+        float t=(i+.5)/32.0-.5;
+        float2 q=uv+travel*t/Params.xy;
+        if(any(q<=0)||any(q>=1))continue;
+        // Mild tent exposure, not a heavily center-weighted smear.
+        float kernel=1-.35*abs(t)*2;
+        possible+=kernel;
+        float d=depthConfidence(q,ds,plane,grad,(q-uv)*float2(ds),edge);
+        float m=motionConfidence(velocity(q,ms),v);
+        float weight=d*m;
+        if(weight<.001)continue;
+        float3 tap=filteredScene(q,ss,ds,plane,grad,uv,edge,center.rgb);
+        // Color is only a secondary clue at ambiguous geometry boundaries.
+        // Ordinary texture details must blur even if their contrast is high.
+        float3 delta=abs(tap-center.rgb),hi=max(abs(tap),abs(center.rgb));
+        float contrast=max(delta.r,max(delta.g,delta.b))/max(.12,max(hi.r,max(hi.g,hi.b)));
+        float uncertain=saturate((1-min(d,m))*.8+edge*.2);
+        float cw=1-.65*saturate(Reject.z*.5)*uncertain*smoothstep(.35,.9,contrast);
+        weight*=cw*kernel;
+        sum+=tap*weight;total+=weight;
+    }
+    float accepted=saturate(total/max(possible,.001));
+    if(Params.w>3.5)return float4(1-accepted,accepted,0,center.a);
+    if(total<.001)return center;
+    // Fade only if the usable shutter interval is extremely sparse. No blanket
+    // per-pixel edge veto, double attenuation or fixed 85% blend ceiling.
+    float coverage=smoothstep(.06,.40,accepted);
+    float amount=smoothstep(.35,1.5,distance)*coverage;
+    return float4(lerp(center.rgb,sum/total,amount),center.a);
 }
 
 // Rockport-inspired SDR look, not a recreation of the earlier NFS preset.
