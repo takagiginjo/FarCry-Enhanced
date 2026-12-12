@@ -56,12 +56,22 @@ float motionConfidence(float2 q,float2 v){
     float weight=1-smoothstep(.28,.95,diff*max(1,Reject.y));
     return lerp(1,weight,saturate(Reject.y));
 }
-float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float2 grad,float2 centerUV,float edge,float3 fallback){
+// Independent silhouette guard, only with native linear depth. Large relative
+// depth gaps identify potential foreground/background mixing without assuming
+// a weapon rectangle, absolute depth units, or a particular material ID.
+float silhouetteWeight(float2 uv,uint2 ds,float centerZ){
+    if(Native.x<.5||Native.y<=0)return 1;
+    float q=depthAt(uv,ds);
+    if(!validDepth(q))return 1-saturate(Native.y);
+    float ratio=max(centerZ,q)/max(min(centerZ,q),1e-6);
+    return 1-saturate(Native.y)*smoothstep(1.7,3.0,ratio);
+}
+float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float2 grad,float2 centerUV,float edge,float centerZ,float3 fallback,out float silhouetteCoverage){
     // Manual bilinear sampling avoids dependency on any game sampler state.
     // Reject individual bilinear contributors across depth boundaries.
     float2 f=uv*float2(sceneSize)-.5;
     int2 base=int2(floor(f));float2 t=frac(f);
-    float3 sum=0;float weight=0;
+    float3 sum=0;float weight=0;silhouetteCoverage=0;
     [unroll]for(int y=0;y<2;++y){
         [unroll]for(int x=0;x<2;++x){
             int2 p=clamp(base+int2(x,y),int2(0,0),int2(sceneSize)-1);
@@ -71,9 +81,13 @@ float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float
             // protection only matters around geometry discontinuities.
             if(Reject.w>0.001&&Reject.x>0.001&&edge>0.08)
                 w*=depthConfidence(puv,depthSize,plane,grad,(puv-centerUV)*float2(depthSize),edge);
+            float guard= silhouetteWeight(puv,depthSize,centerZ);
+            silhouetteCoverage+=w*guard;
+            w*=guard;
             sum+=Scene.Load(int3(p,0)).rgb*w;weight+=w;
         }
     }
+    if(Native.x<.5||Native.y<=0)silhouetteCoverage=1;
     return weight>1e-5?sum/weight:fallback;
 }
 float4 Blur(float4 pos){
@@ -116,7 +130,7 @@ float4 Blur(float4 pos){
     }
     // 32 evenly spaced midpoint samples over a continuous shutter interval.
     // Do not terminate a side because one sample crosses a different surface.
-    float3 sum=0;float total=0,possible=0;
+    float3 sum=0;float total=0,possible=0,baseAccepted=0;
     [loop]for(int i=0;i<32;++i){
         float t=(i+.5)/32.0-.5;
         float2 q=uv+travel*t/Params.xy;
@@ -128,7 +142,8 @@ float4 Blur(float4 pos){
         float m=motionConfidence(velocity(q,ms),v);
         float weight=d*m;
         if(weight<.001)continue;
-        float3 tap=filteredScene(q,ss,ds,plane,grad,uv,edge,center.rgb);
+        float silhouetteCoverage;
+        float3 tap=filteredScene(q,ss,ds,plane,grad,uv,edge,z,center.rgb,silhouetteCoverage);
         // Color is only a secondary clue at ambiguous geometry boundaries.
         // Ordinary texture details must blur even if their contrast is high.
         float3 delta=abs(tap-center.rgb),hi=max(abs(tap),abs(center.rgb));
@@ -136,10 +151,14 @@ float4 Blur(float4 pos){
         float uncertain=saturate((1-min(d,m))*.8+edge*.2);
         float cw=1-.65*saturate(Reject.z*.5)*uncertain*smoothstep(.35,.9,contrast);
         weight*=cw*kernel;
+        baseAccepted+=weight;
+        // Normalize remaining same-layer contributors. The separate guard does
+        // not globally shorten the shutter or change the ordinary coverage fade.
+        weight*=silhouetteCoverage;
         sum+=tap*weight;total+=weight;
     }
-    float accepted=saturate(total/max(possible,.001));
-    if(Params.w>3.5)return float4(1-accepted,accepted,0,center.a);
+    float accepted=saturate(baseAccepted/max(possible,.001));
+    if(Params.w>3.5){float actual=saturate(total/max(possible,.001));return float4(1-actual,actual,0,center.a);}
     if(total<.001)return center;
     // Fade only if the usable shutter interval is extremely sparse. No blanket
     // per-pixel edge veto, double attenuation or fixed 85% blend ceiling.
