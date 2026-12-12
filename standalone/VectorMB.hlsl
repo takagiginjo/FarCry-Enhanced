@@ -1,12 +1,14 @@
 // FarCry VectorMB standalone: native R8G8 encoded velocity, independent depth.
 // Motion decode based on HenDGS/fc5-dlss v1.1.1 Luma_PrepareInputs.hlsl.
-cbuffer Settings : register(b0) { float4 Params; float4 Extra; float4 Grade; float4 Reject; };
+cbuffer Settings : register(b0) { float4 Params; float4 Extra; float4 Grade; float4 Reject; float4 Native; };
 Texture2D<float4> Scene : register(t0);
-Texture2D<float2> Encoded : register(t1);
+Texture2D<float4> Encoded : register(t1);
 Texture2D<float> Depth : register(t2);
 int2 pixel(float2 uv,uint2 sz) { return clamp(int2(uv*float2(sz)),int2(0,0),int2(sz)-1); }
 float2 velocity(float2 uv,uint2 sz) {
-    float2 x=Encoded.Load(int3(pixel(uv,sz),0))-0.498039216;
+    float4 sampleValue=Encoded.Load(int3(pixel(uv,sz),0));
+    if(Native.x>0.5)return sampleValue.w>0.5?sampleValue.xy*Params.xy*Extra.xy:float2(0,0);
+    float2 x=sampleValue.xy-0.498039216;
     float2 a=abs(x);
     float2 sg=float2(x.x>=0?1:-1,x.y>=0?1:-1);
     float2 q=2*a; q*=q; q*=q;
@@ -14,10 +16,11 @@ float2 velocity(float2 uv,uint2 sz) {
     float2 decoded=float2(a.x<0.334370166?sg.x*q.x:tail.x,a.y<0.334370166?sg.y*q.y:tail.y);
     return decoded*0.1*Params.xy*Extra.xy;
 }
-float depthAt(float2 uv,uint2 sz) { return Depth.Load(int3(pixel(uv,sz),0)); }
+float depthAt(float2 uv,uint2 sz) { if(Native.x>0.5)return Encoded.Load(int3(pixel(uv,sz),0)).z;return Depth.Load(int3(pixel(uv,sz),0)); }
+bool validDepth(float d){return isfinite(d)&&d>=0&&(Native.x>0.5?d>0:d<=1);}
 float confidence(float2 uv,uint2 ms,uint2 ds,float z,float2 v) {
     float d=depthAt(uv,ds);
-    if(!isfinite(d)||d<0||d>1) return 0;
+    if(!validDepth(d)) return 0;
     float dz=abs(d-z)/max(max(abs(d),abs(z)),0.00001);
     float dw=lerp(1.0,1-smoothstep(0.012,0.035,dz*max(1.0,Reject.x)),saturate(Reject.x));
     float2 q=velocity(uv,ms);
@@ -45,8 +48,8 @@ float4 Blur(float4 pos) {
         return float4(float3(0.5+0.5*clamp(q/16,-1,1),saturate(length(q)/32))*smoothstep(0.2,1,length(q)),center.a);
     }
     float z=depthAt(uv,ds);
-    if(!isfinite(z)||z<0||z>1) return center;
-    if(Params.w>2.5 && Params.w<3.5) return float4(z.xxx,center.a);
+    if(!validDepth(z)) return center;
+    if(Params.w>2.5 && Params.w<3.5) {float d=Native.x>0.5?saturate(log2(1+z)/16):z;return float4(d.xxx,center.a);}
     if(Params.w<3.5 && speed*Params.z<0.65) return center;
     float2 texel=1.0/float2(ms);
     float edge=1;

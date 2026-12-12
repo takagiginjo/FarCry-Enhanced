@@ -29,6 +29,12 @@ jobs:
           $imgui = (Resolve-Path reshade/deps/imgui).Path
           & $fxc.FullName /nologo /T ps_5_0 /E main /Fh "$dir/VectorMBBytecode.h" /Vn g_VectorMB "$dir/VectorMB.hlsl"
           if ($LASTEXITCODE -ne 0) { throw 'Shader compile failed' }
+          & $fxc.FullName /nologo /T cs_5_0 /E main /Fh "$dir/NativeMotionBytecode.h" /Vn g_NativeMotion "$dir/NativeMotion.hlsl"
+          if ($LASTEXITCODE -ne 0) { throw 'Native motion compile failed' }
+          foreach ($entry in @('Combine','Horizontal','Vertical')) {
+            & $fxc.FullName /nologo /T ps_5_0 /E $entry /Fh "$dir/Bloom${entry}Bytecode.h" /Vn "g_Bloom$entry" "$dir/NativeBloom.hlsl"
+            if ($LASTEXITCODE -ne 0) { throw "Bloom $entry compile failed" }
+          }
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$vs) { throw 'Visual Studio missing' }
@@ -48,9 +54,9 @@ jobs:
           New-Item -ItemType Directory -Force stage/bin | Out-Null
           Copy-Item standalone/FarCry-VectorMB.addon64,standalone/FarCry-VectorMB.ini,standalone/DuniaDisassemble.exe,standalone/Disassemble-Dunia.cmd stage/bin/
           Copy-Item standalone/README.md,LICENSE.md stage/
-          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.3.4.zip
+          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.3.5.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry-VectorMB-Standalone-v0.3.4
-          path: FarCry-VectorMB-Standalone-v0.3.4.zip
+          name: FarCry-VectorMB-Standalone-v0.3.5
+          path: FarCry-VectorMB-Standalone-v0.3.5.zip
           if-no-files-found: error
