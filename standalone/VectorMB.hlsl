@@ -56,6 +56,24 @@ float motionConfidence(float2 q,float2 v){
     float weight=1-smoothstep(.28,.95,diff*max(1,Reject.y));
     return lerp(1,weight,saturate(Reject.y));
 }
+// Subpixel radial lens dispersion in scene samples, before shutter integration.
+// No displacement at the centre; edge taper avoids sampling beyond the frame.
+float3 lensSample(int2 p,uint2 sz){
+    float3 c=Scene.Load(int3(p,0)).rgb;
+    if(Native.z<=0 || Params.w>1.5)return c;
+    float2 uv=(float2(p)+.5)/float2(sz);
+    float2 r=uv*2-1;
+    float fade=saturate(min(min(uv.x,1-uv.x)*sz.x,min(uv.y,1-uv.y)*sz.y)/4);
+    float2 shift=r*dot(r,r)*Native.z*1.5*Params.y/1080*fade;
+    float2 f=float2(p)+shift;
+    int2 a=int2(floor(f));float2 t=frac(f);int2 hi=int2(sz)-1;
+    c.r=lerp(lerp(Scene.Load(int3(clamp(a,0,hi),0)).r,Scene.Load(int3(clamp(a+int2(1,0),0,hi),0)).r,t.x),
+             lerp(Scene.Load(int3(clamp(a+int2(0,1),0,hi),0)).r,Scene.Load(int3(clamp(a+1,0,hi),0)).r,t.x),t.y);
+    f=float2(p)-shift;a=int2(floor(f));t=frac(f);
+    c.b=lerp(lerp(Scene.Load(int3(clamp(a,0,hi),0)).b,Scene.Load(int3(clamp(a+int2(1,0),0,hi),0)).b,t.x),
+             lerp(Scene.Load(int3(clamp(a+int2(0,1),0,hi),0)).b,Scene.Load(int3(clamp(a+1,0,hi),0)).b,t.x),t.y);
+    return c;
+}
 float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float2 grad,float2 centerUV,float edge,float3 fallback){
     // Manual bilinear sampling avoids dependency on any game sampler state.
     // Reject individual bilinear contributors across depth boundaries.
@@ -71,7 +89,7 @@ float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float
             // protection only matters around geometry discontinuities.
             if(Reject.w>0.001&&Reject.x>0.001&&edge>0.08)
                 w*=depthConfidence(puv,depthSize,plane,grad,(puv-centerUV)*float2(depthSize),edge);
-            sum+=Scene.Load(int3(p,0)).rgb*w;weight+=w;
+            sum+=lensSample(p,sceneSize)*w;weight+=w;
         }
     }
     return weight>1e-5?sum/weight:fallback;
@@ -103,13 +121,14 @@ float3 blendMotionEdge(float3 base,float2 uv,uint2 ms,uint2 ds,uint2 ss,float2 v
         float lateral=length(dpix-dot(dpix,travel/len)*(travel/len));
         float hit=(1-smoothstep(.5,1.75,lateral))* (1-smoothstep(len*.5,len*.5+1.0,along));
         float weight=hit*discontinuity;
-        accum+=Scene.Load(int3(pixel(q,ss),0)).rgb*weight;total+=weight;
+        accum+=lensSample(pixel(q,ss),ss)*weight;total+=weight;
     }
     return total>1e-5?lerp(base,accum/total,saturate(Native.y)*.4*saturate(total)):base;
 }
 float4 Blur(float4 pos){
     int2 p=int2(pos.xy);
     float4 center=Scene.Load(int3(p,0));
+    if(Native.z>0&&Params.w<1.5)center.rgb=lensSample(p,uint2(Params.xy));
     if(Params.w>4.5){
         if(abs(pos.x-Params.x*.5)<24&&pos.y>=12&&pos.y<24)return float4(0,1,0,center.a);
         return center;

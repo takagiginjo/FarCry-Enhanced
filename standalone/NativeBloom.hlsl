@@ -23,6 +23,13 @@ float4 Gaussian(Input i,float2 axis){
     col+=(tap(i.uv-s)+tap(i.uv+s))*.190713;
     col+=(tap(i.uv-2*s)+tap(i.uv+2*s))*.131075;
     col+=(tap(i.uv-3*s)+tap(i.uv+3*s))*.070159;
+    if(Controls.z>0){
+        float3 wide=tap(i.uv)*.20;
+        wide+=(tap(i.uv-2*s)+tap(i.uv+2*s))*.18;
+        wide+=(tap(i.uv-4*s)+tap(i.uv+4*s))*.13;
+        wide+=(tap(i.uv-6*s)+tap(i.uv+6*s))*.09;
+        col=lerp(col,wide,saturate(Controls.z));
+    }
     return float4(col,0);
 }
 float4 Horizontal(Input i):SV_Target{return Gaussian(i,float2(1,0));}
