@@ -60,7 +60,7 @@ float motionConfidence(float2 q,float2 v){
 // No displacement at the centre; edge taper avoids sampling beyond the frame.
 float3 lensSample(int2 p,uint2 sz){
     float3 c=Scene.Load(int3(p,0)).rgb;
-    if(Native.z<=0 || Params.w>1.5)return c;
+    [branch]if(Native.z<=0 || Params.w>1.5)return c;
     float2 uv=(float2(p)+.5)/float2(sz);
     float2 r=uv*2-1;
     float fade=saturate(min(min(uv.x,1-uv.x)*sz.x,min(uv.y,1-uv.y)*sz.y)/4);
@@ -220,4 +220,13 @@ float4 main(float4 pos:SV_Position):SV_Target {
     float4 color=Blur(pos);
     if(Params.w<1.5&&Extra.w>0.0)color.rgb=Rockport(color.rgb,Extra.w);
     return color;
+}
+
+// Same lens formula as the original per-tap path, executed once per scene pixel.
+RWTexture2D<float4> LensOutput:register(u0);
+[numthreads(8,8,1)]
+void LensPrefilter(uint3 id:SV_DispatchThreadID){
+    uint2 size=uint2(Params.xy);if(any(id.xy>=size))return;
+    int2 p=int2(id.xy);float4 c=Scene.Load(int3(p,0));
+    LensOutput[p]=float4(lensSample(p,size),c.a);
 }

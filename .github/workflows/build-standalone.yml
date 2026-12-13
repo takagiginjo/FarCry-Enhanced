@@ -29,6 +29,8 @@ jobs:
           $imgui = (Resolve-Path reshade/deps/imgui).Path
           & $fxc.FullName /nologo /T ps_5_0 /E main /Fh "$dir/VectorMBBytecode.h" /Vn g_VectorMB "$dir/VectorMB.hlsl"
           if ($LASTEXITCODE -ne 0) { throw 'Shader compile failed' }
+          & $fxc.FullName /nologo /T cs_5_0 /E LensPrefilter /Fh "$dir/LensPrefilterBytecode.h" /Vn g_LensPrefilter "$dir/VectorMB.hlsl"
+          if ($LASTEXITCODE -ne 0) { throw 'Lens prefilter compile failed' }
           & $fxc.FullName /nologo /T cs_5_0 /E main /Fh "$dir/NativeMotionBytecode.h" /Vn g_NativeMotion "$dir/NativeMotion.hlsl"
           if ($LASTEXITCODE -ne 0) { throw 'Native motion compile failed' }
           & $fxc.FullName /nologo /T cs_5_0 /E main /Fh "$dir/NativeGTAOBytecode.h" /Vn g_NativeGTAO "$dir/NativeGTAO.hlsl"
@@ -60,9 +62,9 @@ jobs:
           New-Item -ItemType Directory -Force stage/bin | Out-Null
           Copy-Item standalone/FarCry-VectorMB.addon64,standalone/FarCry-VectorMB.ini,standalone/DuniaDisassemble.exe,standalone/Disassemble-Dunia.cmd stage/bin/
           Copy-Item standalone/README.md,LICENSE.md stage/
-          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.5.5-rtss.zip
+          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.5.6-opt.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry-VectorMB-Standalone-v0.5.5-rtss
-          path: FarCry-VectorMB-Standalone-v0.5.5-rtss.zip
+          name: FarCry-VectorMB-Standalone-v0.5.6-opt
+          path: FarCry-VectorMB-Standalone-v0.5.6-opt.zip
           if-no-files-found: error

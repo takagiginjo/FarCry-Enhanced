@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include "VectorMBBytecode.h"
+#include "LensPrefilterBytecode.h"
 #include "NativeMotionBytecode.h"
 #include "BloomCombineBytecode.h"
 #include "BloomHorizontalBytecode.h"
@@ -52,7 +53,10 @@ struct State {
     ComPtr<ID3D11ComputeShader> full_cs;
     ComPtr<ID3D11PixelShader> bloom_ps[3];
     ComPtr<ID3D11Buffer> bloom_cb;
-    Snapshot ao_copy,post_scene;
+    Snapshot ao_copy,post_scene,lens_scene;
+    ComPtr<ID3D11ComputeShader> lens_cs;
+    ComPtr<ID3D11UnorderedAccessView> lens_uav;
+    uint64_t lens_count=0;
     ComPtr<ID3D11VertexShader> post_vs;
     ComPtr<ID3DDeviceContextState> post_state;
     uint64_t post_count=0,post_guard_skips=0;
@@ -80,6 +84,7 @@ unsigned rtss_mode=0;
 // Independent pass bypasses for RTSS isolation; no saved visual settings changed.
 unsigned rtss_mask=0;
 bool post_manual_state=true;
+bool ca_prefilter=true;
 constexpr unsigned RTSS_POST=1,RTSS_BLOOM=2,RTSS_AO=4,RTSS_MV=8,RTSS_SHARP=16,RTSS_SNAPSHOT=32;
 struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} };
 bool enabled=true,no_sharpen=true;
@@ -498,6 +503,51 @@ bool native_bloom(State& s,ID3D11DeviceContext* ctx,uint32_t h,UINT count,UINT i
 // process the already-resolved scene immediately before the verified UI
 // composite (765C1510, captured after SHARP). No replay of the UI draw.
 // Context-state swap isolates our fullscreen triangle and restores game state.
+// Calculate lens dispersion once per source pixel, rather than per shutter tap.
+// Private fp16 image retains interpolated color without an extra UNORM quantization.
+// No context state swap or ClearState, and no changes to the game's temporal history.
+ID3D11ShaderResourceView* prefilter_ca(State& s,ID3D11DeviceContext* ctx,ID3D11Device* dev,
+    ID3D11ShaderResourceView* source,float (&params)[20],UINT w,UINT h){
+    if(!ca_prefilter||params[18]<=0.f||params[3]!=1.f||params[2]<=0.f||!source)return source;
+    ComPtr<ID3D11DeviceContext1> c1;
+    if(FAILED(ctx->QueryInterface(IID_PPV_ARGS(c1.GetAddressOf()))))return source;
+    ComPtr<ID3D11Predicate> pred;BOOL pred_value=FALSE;
+    ctx->GetPredication(pred.GetAddressOf(),&pred_value);if(pred)return source;
+    if(!s.lens_cs&&FAILED(dev->CreateComputeShader(g_LensPrefilter,sizeof(g_LensPrefilter),nullptr,s.lens_cs.GetAddressOf())))return source;
+    if(!s.lens_scene.view||s.lens_scene.width!=w||s.lens_scene.height!=h){
+        Snapshot tmp;ComPtr<ID3D11UnorderedAccessView> uav;
+        D3D11_TEXTURE2D_DESC d{};d.Width=w;d.Height=h;d.ArraySize=d.MipLevels=d.SampleDesc.Count=1;
+        d.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;d.Usage=D3D11_USAGE_DEFAULT;
+        d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
+        if(FAILED(dev->CreateTexture2D(&d,nullptr,tmp.texture.GetAddressOf()))||
+           FAILED(dev->CreateShaderResourceView(tmp.texture.Get(),nullptr,tmp.view.GetAddressOf()))||
+           FAILED(dev->CreateUnorderedAccessView(tmp.texture.Get(),nullptr,uav.GetAddressOf())))return source;
+        tmp.width=w;tmp.height=h;s.lens_scene=std::move(tmp);s.lens_uav=std::move(uav);
+    }
+    ComPtr<ID3D11ComputeShader> prev_cs;ID3D11ClassInstance* classes[256]{};UINT cn=256;
+    ctx->CSGetShader(prev_cs.GetAddressOf(),classes,&cn);
+    for(UINT i=0;i<std::min(cn,256u);++i)if(classes[i])classes[i]->Release();
+    if(cn)return source;
+    ComPtr<ID3D11ShaderResourceView> prev_sr;ctx->CSGetShaderResources(0,1,prev_sr.GetAddressOf());
+    ComPtr<ID3D11UnorderedAccessView> prev_uav;ctx->CSGetUnorderedAccessViews(0,1,prev_uav.GetAddressOf());
+    ComPtr<ID3D11Buffer> prev_cb;UINT first=0,num=0;
+    c1->CSGetConstantBuffers1(0,1,prev_cb.GetAddressOf(),&first,&num);
+    ctx->UpdateSubresource(s.cb.Get(),0,nullptr,params,0,0);
+    ID3D11Buffer* buffer=s.cb.Get();UINT keep=UINT(-1);
+    ID3D11UnorderedAccessView* u=s.lens_uav.Get();
+    ctx->CSSetShader(s.lens_cs.Get(),nullptr,0);ctx->CSSetConstantBuffers(0,1,&buffer);
+    ctx->CSSetUnorderedAccessViews(0,1,&u,&keep);ctx->CSSetShaderResources(0,1,&source);
+    ctx->Dispatch((w+7)/8,(h+7)/8,1);
+    u=nullptr;ctx->CSSetUnorderedAccessViews(0,1,&u,&keep);
+    ID3D11ShaderResourceView* sr=prev_sr.Get();ctx->CSSetShaderResources(0,1,&sr);
+    u=prev_uav.Get();ctx->CSSetUnorderedAccessViews(0,1,&u,&keep);
+    buffer=prev_cb.Get();if(buffer)c1->CSSetConstantBuffers1(0,1,&buffer,&first,&num);
+    else ctx->CSSetConstantBuffers(0,1,&buffer);
+    ctx->CSSetShader(prev_cs.Get(),nullptr,0);
+    params[18]=0.f; // VMB samples pre-dispersed image, not per-tap CA.
+    if(++s.lens_count==1)log("[DuniaLens] First optimized CA prefilter dispatched");
+    return s.lens_scene.view.Get();
+}
 bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
     if(!upscale_route||!s.ready||s.done||!s.upscale_target||!next_hash||next_hash==SHARP||next_hash==TAA||next_hash==ADS||
        (!enabled&&!diagnostic&&!rockport&&ca_strength==0.f))return false;
@@ -532,7 +582,7 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
         if(FAILED(dev->CreateTexture2D(&cd,nullptr,tmp.texture.GetAddressOf()))||FAILED(dev->CreateShaderResourceView(tmp.texture.Get(),nullptr,tmp.view.GetAddressOf())))return false;
         tmp.width=td.Width;tmp.height=td.Height;s.post_scene=std::move(tmp);
     }
-    const float cb[20]={float(td.Width),float(td.Height),(shutter/100)*(dlss_shutter_scale/100),diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
+    float cb[20]={float(td.Width),float(td.Height),(shutter/100)*(dlss_shutter_scale/100),diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
         scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
         saturation/100,contrast/100,temperature/100,darkness/100,
         depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,0};
@@ -576,6 +626,7 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
         // Keep any output UAV bindings and counters intact.
         ctx->OMSetRenderTargetsAndUnorderedAccessViews(0,nullptr,nullptr,0,D3D11_KEEP_UNORDERED_ACCESS_VIEWS,nullptr,nullptr);
         ctx->CopyResource(s.post_scene.texture.Get(),target.Get());
+    ID3D11ShaderResourceView* lens_source=prefilter_ca(s,ctx,dev.Get(),s.post_scene.view.Get(),cb,td.Width,td.Height);
         ctx->UpdateSubresource(s.cb.Get(),0,nullptr,cb,0,0);
         ID3D11RenderTargetView* out=rt.Get();
         ctx->OMSetRenderTargetsAndUnorderedAccessViews(1,&out,nullptr,0,D3D11_KEEP_UNORDERED_ACCESS_VIEWS,nullptr,nullptr);
@@ -584,7 +635,7 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
         ctx->RSSetState(nullptr);ctx->RSSetViewports(1,&vp);
         ctx->IASetInputLayout(nullptr);ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(s.post_vs.Get(),nullptr,0);ctx->PSSetShader(s.ps.Get(),nullptr,0);
-        ID3D11ShaderResourceView* inputs[]={s.post_scene.view.Get(),use_full?s.full.view.Get():s.motion.view.Get(),s.depth.view.Get()};
+        ID3D11ShaderResourceView* inputs[]={lens_source,use_full?s.full.view.Get():s.motion.view.Get(),s.depth.view.Get()};
         ID3D11Buffer* buffer=s.cb.Get();
         ctx->PSSetShaderResources(0,3,inputs);ctx->PSSetConstantBuffers(0,1,&buffer);
         ctx->Draw(3,0);
@@ -602,11 +653,12 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
     ComPtr<ID3DDeviceContextState> previous;ctx1->SwapDeviceContextState(s.post_state.Get(),previous.GetAddressOf());
     ctx->ClearState();
     ctx->CopyResource(s.post_scene.texture.Get(),target.Get());
+    ID3D11ShaderResourceView* lens_source=prefilter_ca(s,ctx,dev.Get(),s.post_scene.view.Get(),cb,td.Width,td.Height);
     ctx->UpdateSubresource(s.cb.Get(),0,nullptr,cb,0,0);
     ID3D11RenderTargetView* out=rt.Get();ctx->OMSetRenderTargets(1,&out,nullptr);
     ctx->RSSetViewports(1,&vp);ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(s.post_vs.Get(),nullptr,0);ctx->PSSetShader(s.ps.Get(),nullptr,0);
-    ID3D11ShaderResourceView* inputs[]={s.post_scene.view.Get(),use_full?s.full.view.Get():s.motion.view.Get(),s.depth.view.Get()};
+    ID3D11ShaderResourceView* inputs[]={lens_source,use_full?s.full.view.Get():s.motion.view.Get(),s.depth.view.Get()};
     ID3D11Buffer* buffer=s.cb.Get();ctx->PSSetShaderResources(0,3,inputs);ctx->PSSetConstantBuffers(0,1,&buffer);
     ctx->Draw(3,0);ctx->ClearState();ctx1->SwapDeviceContextState(previous.Get(),nullptr);
     }
@@ -691,13 +743,14 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     ID3D11ShaderResourceView* saved[3]{};ctx->PSGetShaderResources(0,3,saved);
     ComPtr<ID3D11Buffer> prevcb;ctx->PSGetConstantBuffers(0,1,prevcb.GetAddressOf());
     const bool use_full=native_motion&&s.full_ready&&s.full.width==td.Width&&s.full.height==td.Height;
-    const float cb[20]={float(td.Width),float(td.Height),shutter/100,diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
+    float cb[20]={float(td.Width),float(td.Height),shutter/100,diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
         scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
         saturation/100,contrast/100,temperature/100,darkness/100,
         depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,0};
+    ID3D11ShaderResourceView* lens_source=prefilter_ca(s,ctx,dev.Get(),t0.Get(),cb,td.Width,td.Height);
     ctx->UpdateSubresource(s.cb.Get(),0,nullptr,cb,0,0);
     ID3D11Buffer* buffer=s.cb.Get();
-    ID3D11ShaderResourceView* resources[]={t0.Get(),use_full?s.full.view.Get():s.motion.view.Get(),s.depth.view.Get()};
+    ID3D11ShaderResourceView* resources[]={lens_source,use_full?s.full.view.Get():s.motion.view.Get(),s.depth.view.Get()};
     ctx->PSSetShaderResources(0,3,resources);ctx->PSSetConstantBuffers(0,1,&buffer);
     ctx->PSSetShader(s.ps.Get(),nullptr,0);
     if(indexed)ctx->DrawIndexedInstanced(count,instances,first,base,firstinst);
@@ -790,7 +843,7 @@ void overlay(ra::effect_runtime*) {
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.5 RTSS experiment");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.6 CA optimization");
     ImGui::TextUnformatted("Native TAA / SDR | experimental reduced-scale pre-HUD route");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -912,6 +965,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         rtss_mode=std::min(4u,GetPrivateProfileIntW(L"VectorMB",L"RTSSDiagnosticMode",0,ini));
         rtss_mask=GetPrivateProfileIntW(L"VectorMB",L"RTSSPassBypass",0,ini)&63u;
         post_manual_state=GetPrivateProfileIntW(L"VectorMB",L"PostDLSSManualState",1,ini)!=0;
+        ca_prefilter=GetPrivateProfileIntW(L"VectorMB",L"OptimizedCA",1,ini)!=0;
         gui_enabled=rtss_mode==0&&GetPrivateProfileIntW(L"VectorMB",L"EnableGUI",1,ini)!=0;
         dedicated_gui=GetPrivateProfileIntW(L"VectorMB",L"DedicatedGUI",1,ini)!=0;
         upscale_route=GetPrivateProfileIntW(L"VectorMB",L"EarlyDLSSBlur",1,ini)!=0;
