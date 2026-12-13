@@ -77,6 +77,9 @@ std::unordered_map<ra::device*,State> states;
 thread_local bool busy=false;
 // Startup-only diagnostic mode, default zero preserves all effects.
 unsigned rtss_mode=0;
+// Independent pass bypasses for RTSS isolation; no saved visual settings changed.
+unsigned rtss_mask=0;
+constexpr unsigned RTSS_POST=1,RTSS_BLOOM=2,RTSS_AO=4,RTSS_MV=8,RTSS_SHARP=16,RTSS_SNAPSHOT=32;
 struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} };
 bool enabled=true,no_sharpen=true;
 bool native_motion=false;
@@ -408,11 +411,11 @@ bool dispatch(ra::command_list* cl,uint32_t x,uint32_t y,uint32_t z) {
     const auto h=hash(s,cs.Get());
     Guard guard;
     trace_compute(s,ctx,h,x,y,z);
-    if(h==AO_PRODUCER)return replace_gtao(s,ctx,x,y,z);
-    if(h==AO)return adjust_ao(s,ctx,x,y,z);
+    if(h==AO_PRODUCER)return (rtss_mask&RTSS_AO)?false:replace_gtao(s,ctx,x,y,z);
+    if(h==AO)return (rtss_mask&RTSS_AO)?false:adjust_ao(s,ctx,x,y,z);
     if(h!=MV)return false;
     s.full_ready=false;
-    if(native_motion)s.full_ready=reconstruct_motion(s,ctx);
+    if(native_motion&&!(rtss_mask&RTSS_MV))s.full_ready=reconstruct_motion(s,ctx);
     s.producer_depth.Reset();s.producer_motion.Reset();++s.producers;
     ComPtr<ID3D11UnorderedAccessView> u;ctx->CSGetShaderResources(0,1,s.producer_depth.GetAddressOf());
     ctx->CSGetUnorderedAccessViews(0,1,u.GetAddressOf());
@@ -550,7 +553,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     if(busy||rtss_mode>=2)return false;
     std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
     auto& s=it->second;if(s.done&&!s.trace)return false;
-    const bool early_candidate=upscale_route&&s.ready&&!s.done&&s.upscale_target;
+    const bool early_candidate=!(rtss_mask&RTSS_POST)&&upscale_route&&s.ready&&!s.done&&s.upscale_target;
     if(instances!=1&&!early_candidate)return false;
     auto bound=s.bound.find(cl);if(bound==s.bound.end())return false;
     const uint32_t candidate=bound->second.ps;
@@ -562,7 +565,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     const auto h=hash(s,original.Get());
     Guard guard;
     trace_draw(s,ctx,h,count,indexed);
-    if(!s.done&&(h==BLOOM||h==BLOOM_H||h==BLOOM_V))return native_bloom(s,ctx,h,count,instances,first,base,firstinst,indexed);
+    if(!s.done&&(h==BLOOM||h==BLOOM_H||h==BLOOM_V))return (rtss_mask&RTSS_BLOOM)?false:native_bloom(s,ctx,h,count,instances,first,base,firstinst,indexed);
     // Never replace a subsequent game draw. Insert once, before the first
     // recognized native draw to the recorded upscale target, including geometry.
     if(early_candidate&&h!=SHARP&&h!=TAA&&h!=ADS)post_upscale(s,ctx,h);
@@ -581,6 +584,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     if(h==TAA||h==ADS) {
         // Never modify native temporal history. Snapshot inputs before original TAA.
         s.ready=false;s.taa_target.Reset();s.upscale_target.Reset();
+        if(rtss_mask&RTSS_SNAPSHOT)return false;
         if(!single||!source||source.Get()!=s.producer_motion.Get()||!t2||!s.producer_depth)return false;
         ComPtr<ID3D11Resource> color;t2->GetResource(color.GetAddressOf());
         if(!texture(color.Get(),sd)||sd.Width!=td.Width||sd.Height!=td.Height)return false;
@@ -607,7 +611,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
        dsv) {++s.skips;return false;}
     D3D11_VIEWPORT vp{};UINT vn=1;ctx->RSGetViewports(&vn,&vp);
     if(vn!=1||vp.TopLeftX!=0||vp.TopLeftY!=0||vp.Width!=float(td.Width)||vp.Height!=float(td.Height)) {++s.skips;return false;}
-    if(!enabled&&!diagnostic&&!no_sharpen&&!rockport&&ca_strength==0.f)return false;
+    if((rtss_mask&RTSS_SHARP)||(!enabled&&!diagnostic&&!no_sharpen&&!rockport&&ca_strength==0.f))return false;
     ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());
     if(!s.ps&&FAILED(dev->CreatePixelShader(g_VectorMB,sizeof(g_VectorMB),nullptr,s.ps.GetAddressOf())))return false;
     if(!s.cb) {
@@ -721,7 +725,7 @@ void overlay(ra::effect_runtime*) {
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.3 RTSS diagnostic");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.4 RTSS pass diagnostic");
     ImGui::TextUnformatted("Native TAA / SDR | experimental reduced-scale pre-HUD route");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -841,6 +845,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         GetModuleFileNameW(module,ini,MAX_PATH);
         if(auto* end=wcsrchr(ini,L'\\'))wcscpy_s(end+1,MAX_PATH-(end+1-ini),L"FarCry-VectorMB.ini");
         rtss_mode=std::min(4u,GetPrivateProfileIntW(L"VectorMB",L"RTSSDiagnosticMode",0,ini));
+        rtss_mask=GetPrivateProfileIntW(L"VectorMB",L"RTSSPassBypass",0,ini)&63u;
         gui_enabled=rtss_mode==0&&GetPrivateProfileIntW(L"VectorMB",L"EnableGUI",1,ini)!=0;
         dedicated_gui=GetPrivateProfileIntW(L"VectorMB",L"DedicatedGUI",1,ini)!=0;
         upscale_route=GetPrivateProfileIntW(L"VectorMB",L"EarlyDLSSBlur",1,ini)!=0;
@@ -862,7 +867,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         gtao_radius=readFloat(L"GTAORadius",100,25,250);gtao_softness=readFloat(L"GTAOSoftness",60,0,100);edge_blur=readFloat(L"MotionEdgeBlend",50,0,100);
         depth_reject=readFloat(L"DepthRejection",100,0,200);velocity_reject=readFloat(L"VelocityRejection",100,0,200);
         color_reject=readFloat(L"ColorRejection",100,0,200);edge_protect=readFloat(L"EdgeProtection",100,0,100);
-        char rtss_msg[100];sprintf_s(rtss_msg,"[FarCry RTSS diagnostic] Mode=%u",rtss_mode);log(rtss_msg);
+        char rtss_msg[100];sprintf_s(rtss_msg,"[FarCry RTSS diagnostic] Mode=%u PassBypass=%u",rtss_mode,rtss_mask);log(rtss_msg);
         if(rtss_mode>=4)return TRUE;
         reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipeline);
