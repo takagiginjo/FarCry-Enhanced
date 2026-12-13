@@ -1,0 +1,47 @@
+name: Build Watch Dogs Disrupt Probe
+on:
+  push:
+    branches: [watchdogs-probe]
+    paths: ['watchdogs-probe/**', '.github/workflows/build-watchdogs-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch ReShade headers
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git reshade
+          if ($LASTEXITCODE -ne 0) { throw 'ReShade clone failed' }
+      - name: Compile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $inc=(Resolve-Path reshade/include).Path
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars=Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+          Push-Location watchdogs-probe
+          try {
+            $cmd='call "'+$vcvars+'" && cl /nologo /std:c++17 /EHsc /O2 /MT /LD /I"'+$inc+'" Probe.cpp user32.lib /link /OUT:DisruptProbe.addon64'
+            & cmd.exe /d /c $cmd
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path DisruptProbe.addon64)) { throw 'Probe compile failed' }
+            $cmd='call "'+$vcvars+'" && cl /nologo /std:c++17 /EHsc /O2 /MT Disassemble.cpp d3dcompiler.lib /link /OUT:DisruptDisassemble.exe'
+            & cmd.exe /d /c $cmd
+            if ($LASTEXITCODE -ne 0) { throw 'Disassembler compile failed' }
+          } finally { Pop-Location }
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage/bin | Out-Null
+          Copy-Item watchdogs-probe/DisruptProbe.addon64,watchdogs-probe/DisruptDisassemble.exe,watchdogs-probe/Disassemble-Disrupt.cmd stage/bin/
+          Copy-Item watchdogs-probe/README.md,watchdogs-probe/LICENSE,watchdogs-probe/LICENSE-FarCry.md stage/
+          Compress-Archive -Path stage/* -DestinationPath DisruptProbe-v0.1.0.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DisruptProbe-v0.1.0
+          path: DisruptProbe-v0.1.0.zip
+          if-no-files-found: error
