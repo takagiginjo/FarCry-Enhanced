@@ -190,6 +190,7 @@ const char *const kModelNames[] = { "Default", "J (transformer)", "K (transforme
 int g_jitter_mode = 0;
 float g_sharpness = 0.0f;
 float g_jitter_strength = 1.0f;
+int g_sr_border = 2; // render pixels; zero preserves upstream
 float g_mip_offset = -0.5f; // added to log2(render / screen)
 
 // The engine's shaders turn depth back into positions with unjittered matrices.
@@ -292,6 +293,13 @@ void release_ui()
 // Camera maths copied from the game's resolve shader. Velocity there is
 // current UV minus previous UV; DLSS wants previous minus current, in pixels.
 const char kInputsSource[] = R"(
+cbuffer BorderSettings : register(b2) { float Border; float3 BorderPadding; };
+int2 border_pixel(uint2 p, uint2 size)
+{
+    int2 hi=int2(size)-1;
+    int2 pad=min(int2((int)Border,(int)Border),hi/2);
+    return clamp(int2(p),pad,hi-pad);
+}
 cbuffer Viewport : register(b0) { float4 V[34]; };
 cbuffer Antialias : register(b1) { float4 Params0; float4 Params1; };
 Texture2D<float> Depth : register(t0);
@@ -308,7 +316,7 @@ void main(uint3 id : SV_DispatchThreadID)
 		return;
 
 	// The last column and row may be unrendered, see fill_edges.
-	const int3 source = int3(min(id.xy, size - 2), 0);
+	const int3 source = int3(Border > 0 ? border_pixel(id.xy, size) : int2(min(id.xy, size - 2)), 0);
 	const float depth = Depth.Load(source);
 	DepthOut[id.xy] = depth;
 
@@ -317,14 +325,14 @@ void main(uint3 id : SV_DispatchThreadID)
 		velocity.x -= 2.0;
 	if (velocity.y == -1.0)
 	{
-		const float2 uv = (id.xy + 0.5) / size;
+		const float2 uv = (Border > 0 ? float2(source.xy) + 0.5 : float2(id.xy) + 0.5) / size;
 		const float distance = Params1.y / (depth - Params1.x);
 		const float4 view = float4((uv * Params0.xy + Params0.zw) * distance, -distance, 1.0);
 		const float4 world = float4(dot(view, V[27]), dot(view, V[28]), dot(view, V[29]), 1.0);
 		const float3 clip = float3(dot(world, V[30]), dot(world, V[31]), dot(world, V[33]));
 		velocity = uv - (clip.xy / clip.z * float2(0.5, -0.5) + 0.5);
 	}
-	Motion[id.xy] = -velocity * float2(size);
+	Motion[id.xy] = Border > 0 && !all(isfinite(velocity)) ? float2(0,0) : -velocity * float2(size);
 }
 )";
 
@@ -459,6 +467,13 @@ void main(uint3 id : SV_DispatchThreadID)
 // The game's tonemapped frame into a texture DLSS accepts. The last column and
 // row may be unrendered, see fill_edges.
 const char kConvertSource[] = R"(
+cbuffer BorderSettings : register(b2) { float Border; float3 BorderPadding; };
+int2 border_pixel(uint2 p, uint2 size)
+{
+    int2 hi=int2(size)-1;
+    int2 pad=min(int2((int)Border,(int)Border),hi/2);
+    return clamp(int2(p),pad,hi-pad);
+}
 Texture2D<float4> Source : register(t0);
 RWTexture2D<unorm float4> Target : register(u0);
 
@@ -469,7 +484,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	Target.GetDimensions(size.x, size.y);
 	if (any(id.xy >= size))
 		return;
-	Target[id.xy] = float4(Source.Load(int3(min(id.xy, size - 2), 0)).rgb, 1.0);
+	Target[id.xy] = float4(Source.Load(int3(Border > 0 ? border_pixel(id.xy, size) : int2(min(id.xy, size - 2)), 0)).rgb, 1.0);
 }
 )";
 
@@ -493,6 +508,13 @@ void main(uint3 id : SV_DispatchThreadID)
 // DLSS and the bloom chain, which spreads one bad pixel into dark rectangles.
 // max and min return the other operand for NaN.
 const char kCleanSource[] = R"(
+cbuffer BorderSettings : register(b2) { float Border; float3 BorderPadding; };
+int2 border_pixel(uint2 p, uint2 size)
+{
+    int2 hi=int2(size)-1;
+    int2 pad=min(int2((int)Border,(int)Border),hi/2);
+    return clamp(int2(p),pad,hi-pad);
+}
 Texture2D<float4> Source : register(t0);
 RWTexture2D<float4> Target : register(u0);
 
@@ -503,7 +525,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	Target.GetDimensions(size.x, size.y);
 	if (any(id.xy >= size))
 		return;
-	Target[id.xy] = float4(min(max(Source.Load(int3(id.xy, 0)).rgb, 0.0), 65000.0), 1.0);
+	Target[id.xy] = float4(min(max(Source.Load(int3(Border > 0 ? border_pixel(id.xy,size) : int2(id.xy), 0)).rgb, 0.0), 65000.0), 1.0);
 }
 )";
 
@@ -570,6 +592,13 @@ void main(uint3 id : SV_DispatchThreadID)
 // mode: decoding it a second time pushed the darks below what DLSS can resolve.
 // These two passes only drop negative values and set alpha.
 const char kLinearSource[] = R"(
+cbuffer BorderSettings : register(b2) { float Border; float3 BorderPadding; };
+int2 border_pixel(uint2 p, uint2 size)
+{
+    int2 hi=int2(size)-1;
+    int2 pad=min(int2((int)Border,(int)Border),hi/2);
+    return clamp(int2(p),pad,hi-pad);
+}
 Texture2D<float4> Source : register(t0);
 RWTexture2D<float4> Target : register(u0);
 
@@ -580,7 +609,7 @@ void main(uint3 id : SV_DispatchThreadID)
 	Target.GetDimensions(size.x, size.y);
 	if (any(id.xy >= size))
 		return;
-	const float3 c = Source.Load(int3(min(id.xy, size - 2), 0)).rgb;
+	const float3 c = Source.Load(int3(Border > 0 ? border_pixel(id.xy, size) : int2(min(id.xy, size - 2)), 0)).rgb;
 	Target[id.xy] = float4(min(max(c, 0.0), 65000.0), 1.0);
 }
 )";
@@ -989,6 +1018,12 @@ void finish(ID3D11DeviceContext *context, ID3D11UnorderedAccessView *target)
 
 // At the game's temporal resolve: motion vectors and depth are built here. Returns
 // true when the game's draw must be skipped. In DLAA mode DLSS runs right away.
+void bind_sr_border(ID3D11DeviceContext *context)
+{
+    const float values[4] = { g_upscaling ? float(g_sr_border) : 0.f, 0, 0, 0 };
+    context->UpdateSubresource(g_sharpen_constants, 0, nullptr, values, 0, 0);
+    context->CSSetConstantBuffers(2, 1, &g_sharpen_constants);
+}
 bool at_resolve(ID3D11DeviceContext1 *context)
 {
 	ID3D11ShaderResourceView *srvs[3] = {}; // depth, colour, velocity
@@ -1025,6 +1060,7 @@ bool at_resolve(ID3D11DeviceContext1 *context)
 				ID3D11UnorderedAccessView *uavs[2] = { g_motion.uav, g_depth.uav };
 				context->ClearState();
 				context->CSSetShader(g_inputs_shader, nullptr, 0);
+				bind_sr_border(context);
 				context->CSSetConstantBuffers(0, 2, constants);
 				context->CSSetShaderResources(0, 3, srvs);
 				context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
@@ -1033,6 +1069,7 @@ bool at_resolve(ID3D11DeviceContext1 *context)
 				g_inputs_frame = g_frame;
 
 				context->CSSetShader(g_clean_shader, nullptr, 0);
+				bind_sr_border(context);
 				context->CSSetShaderResources(0, 1, &srvs[1]);
 				context->CSSetUnorderedAccessViews(0, 1, &g_clean.uav, nullptr);
 				context->Dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
@@ -1165,6 +1202,7 @@ void compose(ID3D11DeviceContext *context, ID3D11Resource *source)
 			}
 		}
 		context1->CSSetShader(g_hdr_frames ? g_linear_shader : g_convert_shader, nullptr, 0);
+		bind_sr_border(context1);
 		context1->CSSetShaderResources(0, 1, &srv);
 		context1->CSSetUnorderedAccessViews(0, 1, &g_low_color.uav, nullptr);
 		context1->Dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
@@ -2475,6 +2513,7 @@ void save_settings()
 	reshade::set_config_value(nullptr, "WDDLSS", "Quality", g_quality);
 	reshade::set_config_value(nullptr, "WDDLSS", "MipOffset", g_mip_offset);
 	reshade::set_config_value(nullptr, "WDDLSS", "JitterStrength", g_jitter_strength);
+	reshade::set_config_value(nullptr, "WDDLSS", "SRBorderPixels", g_sr_border);
 }
 
 void set_enabled(bool enabled)
@@ -2663,6 +2702,8 @@ void draw_settings(effect_runtime *)
 		ImGui::SetTooltip("Default uses the DLSS runtime's choice. Support depends on the installed runtime and driver overrides. Changes recreate DLSS without restarting the game.");
 	if (ImGui::SliderFloat("Jitter strength", &g_jitter_strength, 0.0f, 1.0f, "%.2f"))
 		save_settings();
+	if (ImGui::SliderInt("DLSS border repair (render px)", &g_sr_border, 0, 4)) { g_reset = true; save_settings(); log_line("SR border repair %d px", g_sr_border); }
+	if (ImGui::IsItemHovered()) ImGui::SetTooltip("Experimental. 0 = original border handling; DLAA is unchanged.");
 	// 1.0 and above cancels the bias in every upscaling preset.
 	if (ImGui::SliderFloat("Texture mip offset", &g_mip_offset, -1.0f, 1.6f, "%.2f"))
 		save_settings();
@@ -2816,6 +2857,8 @@ void load_settings()
 	reshade::get_config_value(nullptr, "WDDLSS", "Quality", g_quality);
 	reshade::get_config_value(nullptr, "WDDLSS", "MipOffset", g_mip_offset);
 	reshade::get_config_value(nullptr, "WDDLSS", "JitterStrength", g_jitter_strength);
+	reshade::get_config_value(nullptr, "WDDLSS", "SRBorderPixels", g_sr_border);
+	if (g_sr_border < 0 || g_sr_border > 4) g_sr_border = 2;
 	if (g_jitter_mode < 0 || g_jitter_mode >= kJitterModes)
 		g_jitter_mode = 0;
 }
@@ -2840,7 +2883,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 		g_log = _wfopen((g_dir + L"\\wddlss.log").c_str(), L"w");
 
 		load_settings();
-		log_line("WDDLSS 1.2.4.1 - unofficial Disrupt compatibility build; FNV-1a WCII variants");
+		log_line("WDDLSS 1.2.4.2 - unofficial Disrupt compatibility; experimental SR border repair");
 
 		reshade::register_overlay("Watch Dogs DLAA", draw_settings);
 		reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
