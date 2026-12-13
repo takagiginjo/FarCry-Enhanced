@@ -52,7 +52,9 @@ void main(uint3 id:SV_DispatchThreadID){
                     float low=na-PI*.5,high=na+PI*.5;
                     float hc0=cos(low),hc1=cos(high);
                     [loop]for(int j=0;j<steps;j++){
-                        float f=(j+.75)/steps;float2 off=dir*projected*f*f;
+                        float f=(j+.75)/steps;
+                        float radial=lerp(f*f,f,saturate(P.w)*.65);
+                        float2 off=dir*projected*radial;
                         [unroll]for(int side=0;side<2;side++){
                             int2 q=p+int2(round(off*(side==0?-1:1)));
                             if(all(q==p)||any(q<0)||any(q>=int2(w,h)))continue;
@@ -61,7 +63,9 @@ void main(uint3 id:SV_DispatchThreadID){
                             float dist=length(delta);
                             if(!all(isfinite(delta))||sd<=0||dist<1e-4||dist>=radius)continue;
                             float horizon=dot(delta/dist,view);
-                            float falloff=1-smoothstep(radius*.25,radius,dist);
+                            float falloff=1-smoothstep(radius*lerp(.25,.10,saturate(P.w)),radius,dist);
+                            // Gentle horizon bias avoids high-contrast one-pixel contacts.
+                            horizon=lerp(horizon,horizon-.035,saturate(P.w));
                             if(side==0)hc0=max(hc0,lerp(cos(low),horizon,falloff));
                             else hc1=max(hc1,lerp(cos(high),horizon,falloff));
                         }

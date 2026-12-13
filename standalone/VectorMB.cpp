@@ -59,6 +59,7 @@ struct State {
     ComPtr<ID3D11ComputeShader> ao_cs,gtao_cs;
     ComPtr<ID3D11Buffer> gtao_cb;
     uint64_t gtao_count=0,gtao_skip=0;
+    bool gtao_active=false;
     ComPtr<ID3D11Buffer> ao_cb;
     uint64_t ao_count=0;
     bool full_ready=false;
@@ -79,7 +80,7 @@ bool enabled=true,no_sharpen=true;
 bool native_motion=false;
 float bloom_intensity=100,bloom_radius=100,bloom_softness=0,ca_strength=0;
 float ao_intensity=100;
-float gtao_radius=100,edge_blur=50;
+float gtao_radius=100,edge_blur=50,gtao_softness=60;
 int ao_mode=0,gtao_quality=1; // 0 SSBC, 1 experimental GTAO
 uint64_t gui_gtao_count=0,gui_gtao_skip=0;
 uint64_t gui_ao_count=0;
@@ -148,7 +149,7 @@ void save() {
     WritePrivateProfileStringW(L"VectorMB",L"ForegroundProtection",nullptr,ini);
     saveFloat(L"MotionEdgeBlend",edge_blur);
     WritePrivateProfileStringW(L"VectorMB",L"EarlyDLSSBlur",upscale_route?L"1":L"0",ini);
-    saveFloat(L"AOIntensity",ao_intensity);saveFloat(L"GTAORadius",gtao_radius);
+    saveFloat(L"AOIntensity",ao_intensity);saveFloat(L"GTAORadius",gtao_radius);saveFloat(L"GTAOSoftness",gtao_softness);
     WritePrivateProfileStringW(L"VectorMB",L"AOMode",ao_mode==1?L"1":L"0",ini);
     WritePrivateProfileStringW(L"VectorMB",L"GTAOQuality",gtao_quality==0?L"0":gtao_quality==1?L"1":L"2",ini);
     saveFloat(L"DepthRejection",depth_reject);saveFloat(L"VelocityRejection",velocity_reject);
@@ -301,7 +302,8 @@ bool reconstruct_motion(State& s,ID3D11DeviceContext* ctx) {
 // output using a private copy. No readback or shared constant-buffer modification.
 // Guard all resources before issuing either dispatch; on mismatch use original.
 bool adjust_ao(State& s,ID3D11DeviceContext* ctx,UINT x,UINT y,UINT z){
-    if(ao_intensity==100.f||z!=1)return false;
+    const bool gtao=ao_mode==1&&s.gtao_active;
+    if((ao_intensity==100.f&&(!gtao||gtao_softness==0.f))||z!=1)return false;
     ComPtr<ID3D11ShaderResourceView> input;ctx->CSGetShaderResources(0,1,input.GetAddressOf());
     if(!typed(input.Get(),DXGI_FORMAT_R32_UINT))return false;
     ComPtr<ID3D11UnorderedAccessView> output,edges;
@@ -336,24 +338,29 @@ bool adjust_ao(State& s,ID3D11DeviceContext* ctx,UINT x,UINT y,UINT z){
     for(UINT i=0;i<std::min(cn,256u);++i)if(classes[i])classes[i]->Release();
     if(cn||!prior)return false;
     ComPtr<ID3D11Buffer> old;ctx->CSGetConstantBuffers(13,1,old.GetAddressOf());
-    const float values[4]={ao_intensity/100.f,0,0,0};
+    ComPtr<ID3D11ShaderResourceView> old_depth;
+    ctx->CSGetShaderResources(1,1,old_depth.GetAddressOf());
+    const float values[4]={ao_intensity/100.f,gtao?gtao_softness/100.f:0.f,gtao?1.f:0.f,0};
     ctx->UpdateSubresource(s.ao_cb.Get(),0,nullptr,values,0,0);
     ctx->Dispatch(x,y,z); // original shader, exactly once
     UINT keep=UINT(-1);ID3D11UnorderedAccessView* u=nullptr;
     ctx->CSSetUnorderedAccessViews(0,1,&u,&keep);
     ctx->CopyResource(s.ao_copy.texture.Get(),dst.Get());
-    ID3D11ShaderResourceView* v=s.ao_copy.view.Get();ctx->CSSetShaderResources(0,1,&v);
+    ID3D11ShaderResourceView* v=s.ao_copy.view.Get();
+    ID3D11ShaderResourceView* ao_inputs[2]={v,gtao?input.Get():nullptr};
+    ctx->CSSetShaderResources(0,2,ao_inputs);
     u=output.Get();ctx->CSSetUnorderedAccessViews(0,1,&u,&keep);
     ID3D11Buffer* cb=s.ao_cb.Get();ctx->CSSetConstantBuffers(13,1,&cb);
     ctx->CSSetShader(s.ao_cs.Get(),nullptr,0);ctx->Dispatch(x,y,z);
     ctx->CSSetShader(prior.Get(),nullptr,0);cb=old.Get();ctx->CSSetConstantBuffers(13,1,&cb);
-    v=input.Get();ctx->CSSetShaderResources(0,1,&v);
+    ID3D11ShaderResourceView* restored[2]={input.Get(),old_depth.Get()};ctx->CSSetShaderResources(0,2,restored);
     if(++s.ao_count==1)log("[DuniaAO] First native SSBC intensity override dispatched");
     return true;
 }
 // Exact captured SSBC producer layout. Preserve packed depth and native downstream filters.
 bool replace_gtao(State& s,ID3D11DeviceContext* ctx,UINT x,UINT y,UINT z){
     auto fail=[&](){if(++s.gtao_skip==1)log("[DuniaGTAO] Producer layout rejected; using native SSBC");return false;};
+    s.gtao_active=false;
     if(ao_mode!=1)return false;
     if(z!=1)return fail();
     ComPtr<ID3D11ShaderResourceView> dep,norm;
@@ -380,11 +387,12 @@ bool replace_gtao(State& s,ID3D11DeviceContext* ctx,UINT x,UINT y,UINT z){
     ctx->CSGetShader(prior.GetAddressOf(),classes,&cn);for(UINT i=0;i<std::min(cn,256u);++i)if(classes[i])classes[i]->Release();
     if(cn||!prior)return fail();
     ctx->CSGetConstantBuffers(13,1,old.GetAddressOf());
-    const float values[4]={gtao_radius/100.f,float(gtao_quality+2),float(4+2*gtao_quality),0};
+    const float values[4]={gtao_radius/100.f,float(gtao_quality+2),float(4+2*gtao_quality),gtao_softness/100.f};
     ctx->UpdateSubresource(s.gtao_cb.Get(),0,nullptr,values,0,0);
     ID3D11Buffer* cb=s.gtao_cb.Get();ctx->CSSetConstantBuffers(13,1,&cb);
     ctx->CSSetShader(s.gtao_cs.Get(),nullptr,0);ctx->Dispatch(x,y,z);
     ctx->CSSetShader(prior.Get(),nullptr,0);cb=old.Get();ctx->CSSetConstantBuffers(13,1,&cb);
+    s.gtao_active=true;
     if(++s.gtao_count==1)log("[DuniaGTAO] First native packed horizon-AO dispatch succeeded");
     return true;
 }
@@ -392,7 +400,7 @@ bool dispatch(ra::command_list* cl,uint32_t x,uint32_t y,uint32_t z) {
     if(busy)return false;
     std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
     auto& s=it->second;auto bound=s.bound.find(cl);
-    if(bound==s.bound.end()||(!s.trace&&bound->second.cs!=MV&&(bound->second.cs!=AO||ao_intensity==100.f)&&(bound->second.cs!=AO_PRODUCER||ao_mode!=1))||!bound->second.cs)return false;
+    if(bound==s.bound.end()||(!s.trace&&bound->second.cs!=MV&&(bound->second.cs!=AO||(ao_intensity==100.f&&!(ao_mode==1&&s.gtao_active&&gtao_softness>0.f)))&&(bound->second.cs!=AO_PRODUCER||ao_mode!=1))||!bound->second.cs)return false;
     auto* ctx=context(cl);if(!ctx)return false;
     ComPtr<ID3D11ComputeShader> cs;ctx->CSGetShader(cs.GetAddressOf(),nullptr,nullptr);
     const auto h=hash(s,cs.Get());
@@ -667,7 +675,7 @@ void dump_shaders(State& s) {
 void present(ra::command_queue* q,ra::swapchain*,const ra::rect*,const ra::rect*,uint32_t,const ra::rect*) {
     if(q->get_device()->get_api()!=ra::device_api::d3d11)return;
     std::lock_guard lock(mutex);auto it=states.find(q->get_device());if(it==states.end())return;
-    auto& s=it->second;gui_full_count=s.full_count;gui_bloom_count=s.bloom_count;gui_ao_count=s.ao_count;gui_gtao_count=s.gtao_count;gui_gtao_skip=s.gtao_skip;gui_post_count=s.post_count;gui_full_ready=s.full_ready;s.full_ready=false;s.last_drawn=s.done;s.ready=false;s.done=false;s.taa_target.Reset();s.upscale_target.Reset();s.producer_depth.Reset();s.producer_motion.Reset();
+    auto& s=it->second;gui_full_count=s.full_count;gui_bloom_count=s.bloom_count;gui_ao_count=s.ao_count;gui_gtao_count=s.gtao_count;gui_gtao_skip=s.gtao_skip;gui_post_count=s.post_count;gui_full_ready=s.full_ready;s.full_ready=false;s.gtao_active=false;s.last_drawn=s.done;s.ready=false;s.done=false;s.taa_target.Reset();s.upscale_target.Reset();s.producer_depth.Reset();s.producer_motion.Reset();
     if(s.trace) {
         char m[128];sprintf_s(m,"[DuniaTrace] END frame=%llu records=%u (limit=160)",s.frames,s.trace_count);log(m);
         s.last_trace_count=s.trace_count;s.trace=false;dump_shaders(s);
@@ -698,20 +706,20 @@ void overlay(ra::effect_runtime*) {
     static bool first=true;
     if(first){first=false;log("[FarCry GUI] Settings callback entered");}
     bool en,ns,rp,pending,nm,full_live,up; int mode;
-    float bi,br,ai,gr,eb,bs,ca;int am,gq;uint64_t full_frames,bloom_passes,ao_passes,post_passes,gtao_passes,gtao_skips;
+    float bi,br,ai,gr,eb,bs,ca,gsf;int am,gq;uint64_t full_frames,bloom_passes,ao_passes,post_passes,gtao_passes,gtao_skips;
     size_t cache_count,cache_size,dump_count,dump_missing;
     float sh,ds,mt,rs,sa,co,te,da,dr,vr,cr,ep,sx,sy;
     GuiStats stats;
     {
         std::lock_guard lock(mutex);
         en=enabled;ns=no_sharpen;rp=rockport;mode=diagnostic;
-        nm=native_motion;bi=bloom_intensity;br=bloom_radius;bs=bloom_softness;ca=ca_strength;ai=ao_intensity;gr=gtao_radius;eb=edge_blur;am=ao_mode;gq=gtao_quality;gtao_passes=gui_gtao_count;gtao_skips=gui_gtao_skip;ao_passes=gui_ao_count;up=upscale_route;post_passes=gui_post_count;full_live=gui_full_ready;full_frames=gui_full_count;bloom_passes=gui_bloom_count;
+        nm=native_motion;bi=bloom_intensity;br=bloom_radius;bs=bloom_softness;ca=ca_strength;ai=ao_intensity;gr=gtao_radius;gsf=gtao_softness;eb=edge_blur;am=ao_mode;gq=gtao_quality;gtao_passes=gui_gtao_count;gtao_skips=gui_gtao_skip;ao_passes=gui_ao_count;up=upscale_route;post_passes=gui_post_count;full_live=gui_full_ready;full_frames=gui_full_count;bloom_passes=gui_bloom_count;
         sh=shutter;ds=dlss_shutter_scale;mt=max_travel;rs=rockport_strength;sa=saturation;co=contrast;te=temperature;da=darkness;
         dr=depth_reject;vr=velocity_reject;cr=color_reject;ep=edge_protect;sx=scale_x;sy=scale_y;
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.1 EXP");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.2 EXP");
     ImGui::TextUnformatted("Native TAA / SDR | experimental reduced-scale pre-HUD route");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -770,6 +778,8 @@ void overlay(ra::effect_runtime*) {
         changed|=ImGui::RadioButton("Experimental GTAO",&am,1);
         if(am==1){
             changed|=ImGui::SliderFloat("GTAO radius",&gr,25,250,"%.0f%%");
+            changed|=ImGui::SliderFloat("GTAO softness",&gsf,0,100,"%.0f%%");
+            ImGui::TextUnformatted("Depth-aware wide contact shadows; 0% disables added softening.");
             changed|=ImGui::RadioButton("Medium (2 slices)",&gq,0);ImGui::SameLine();
             changed|=ImGui::RadioButton("High (3 slices)",&gq,1);ImGui::SameLine();
             changed|=ImGui::RadioButton("Ultra (4 slices)",&gq,2);
@@ -807,7 +817,7 @@ void overlay(ra::effect_runtime*) {
         if(changed){
             enabled=en;no_sharpen=ns;rockport=rp;shutter=sh;dlss_shutter_scale=ds;max_travel=mt;
             native_motion=nm;bloom_intensity=bi;bloom_radius=br;bloom_softness=bs;ca_strength=ca;ao_intensity=ai;upscale_route=up;
-            ao_mode=am;gtao_quality=gq;gtao_radius=gr;edge_blur=eb;
+            ao_mode=am;gtao_quality=gq;gtao_radius=gr;gtao_softness=gsf;edge_blur=eb;
             rockport_strength=rs;saturation=sa;contrast=co;temperature=te;darkness=da;
             depth_reject=dr;velocity_reject=vr;color_reject=cr;edge_protect=ep;scale_x=sx;scale_y=sy;
             markEdited();
@@ -846,7 +856,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         ao_intensity=readFloat(L"AOIntensity",100,0,300);
         ao_mode=GetPrivateProfileIntW(L"VectorMB",L"AOMode",0,ini)==1?1:0;
         gtao_quality=int(std::min(2u,GetPrivateProfileIntW(L"VectorMB",L"GTAOQuality",1,ini)));
-        gtao_radius=readFloat(L"GTAORadius",100,25,250);edge_blur=readFloat(L"MotionEdgeBlend",50,0,100);
+        gtao_radius=readFloat(L"GTAORadius",100,25,250);gtao_softness=readFloat(L"GTAOSoftness",60,0,100);edge_blur=readFloat(L"MotionEdgeBlend",50,0,100);
         depth_reject=readFloat(L"DepthRejection",100,0,200);velocity_reject=readFloat(L"VelocityRejection",100,0,200);
         color_reject=readFloat(L"ColorRejection",100,0,200);edge_protect=readFloat(L"EdgeProtection",100,0,100);
         reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
