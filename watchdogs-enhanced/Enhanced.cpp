@@ -1,4 +1,4 @@
-// Standalone Watch Dogs Enhanced v0.1.2, DX11 / ReShade API 20.
+// Standalone Watch Dogs Enhanced v0.1.3, DX11 / ReShade API 20.
 // Native pass identification from user DisruptShaderDumps. No NGX or game file changes.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -49,7 +49,7 @@ struct State{
 };
 std::unordered_map<ra::device*,State> states;
 bool enabled=true,grade=false;
-float shutter=50,cap=96,mask=0,gradeStrength=65,saturation=73,contrast=30,temp=-75,bloomIntensity=100,bloomSpread=100;
+float shutter=50,cap=96,mask=0,gradeStrength=65,saturation=73,contrast=30,temp=-75,bloomIntensity=100,bloomSpread=100,bloomSoftness=0,caStrength=0;
 bool dirty=false;ULONGLONG edited=0;wchar_t ini[MAX_PATH]{};
 uint64_t ggen=0,gcomp=0,gbloom=0,gskip=0;UINT gw=0,gh=0;
 void log(const char* s){reshade::log::message(reshade::log::level::info,s);}
@@ -63,7 +63,7 @@ void save(){
  WritePrivateProfileStringW(L"Enhanced",L"UrbanDecay",grade?L"1":L"0",ini);
  writef(L"ShutterSpeed",shutter);writef(L"MaxTravel",cap);writef(L"MaskRejection",mask);
  writef(L"GradeStrength",gradeStrength);writef(L"Saturation",saturation);writef(L"Contrast",contrast);writef(L"Temperature",temp);
- writef(L"BloomIntensity",bloomIntensity);writef(L"BloomSpread",bloomSpread);dirty=false;
+ writef(L"BloomIntensity",bloomIntensity);writef(L"BloomSpread",bloomSpread);writef(L"BloomSoftness",bloomSoftness);writef(L"ChromaticAberration",caStrength);dirty=false;
 }
 uint32_t crc(const void* d,size_t n){uint32_t x=~0u;auto p=static_cast<const unsigned char*>(d);while(n--){x^=*p++;for(int k=0;k<8;++k)x=(x>>1)^((0u-(x&1u))&0xedb88320u);}return ~x;}
 void init_pipeline(ra::device* d,ra::pipeline_layout,uint32_t n,const ra::pipeline_subobject* so,ra::pipeline p){
@@ -124,10 +124,10 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
  auto& s=it->second;auto b=s.bound.find(cl);if(b==s.bound.end())return false;
  uint32_t raw_hash=b->second,h=family(raw_hash);const bool wc=windy(raw_hash);
  if(h!=MOTION&&h!=COMPOSITE&&h!=BLOOM)return false;
- if(wc&&++s.wc_seen==1)log("[Disrupt Enhanced] Windy City shader family detected (v0.1.2)");
+ if(wc&&++s.wc_seen==1)log("[Disrupt Enhanced] Windy City shader family detected (v0.1.3)");
  if(h==MOTION){s.ready=false;s.half_id.Reset();s.source_id.Reset();if(!enabled)return false;}
  if(h==COMPOSITE&&(!enabled||!s.ready)&&!grade)return false;
- if(h==BLOOM&&bloomIntensity==100&&bloomSpread==100)return false;
+ if(h==BLOOM&&bloomIntensity==100&&bloomSpread==100&&bloomSoftness==0&&caStrength==0)return false;
  auto* ctx=reinterpret_cast<ID3D11DeviceContext*>(cl->get_native());
  if(!ctx||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
  Guard guard;
@@ -174,7 +174,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
   if(!prepare(s,dev.Get(),raw_hash))return false;
  }
  const float params[12]={shutter/100,cap*float(h==MOTION?d1.Height:td.Height)/1080,mask/100,0,
-     grade?gradeStrength/100:0,saturation/100,contrast/100,temp/100,bloomIntensity/100,bloomSpread/100,0,0};
+     grade?gradeStrength/100:0,saturation/100,contrast/100,temp/100,bloomIntensity/100,bloomSpread/100,bloomSoftness/100,caStrength/100};
  ctx->UpdateSubresource(s.settings.Get(),0,nullptr,params,0,0);ID3D11Buffer* cb=s.settings.Get();ctx->PSSetConstantBuffers(13,1,&cb);
  if(h==MOTION){
   // Replay original fullscreen quad using native vertex shader & matrices.
@@ -211,7 +211,7 @@ void present(reshade::api::effect_runtime* r){
 void overlay(reshade::api::effect_runtime*){
  if(!imgui_function_table_instance())return;
  std::lock_guard lock(mutex);bool changed=false;
- ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.2 | Disrupt Lab");
+ ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.3 | Disrupt Lab");
  ImGui::Text("Full blur: %llu | Composites: %llu",ggen,gcomp);
  ImGui::Text("Bloom: %llu | Skips: %llu | %ux%u",gbloom,gskip,gw,gh);
  changed|=ImGui::Checkbox("Vector Motion Blur",&enabled);
@@ -221,6 +221,8 @@ void overlay(reshade::api::effect_runtime*){
  ImGui::Separator();
  changed|=ImGui::SliderFloat("Bloom intensity",&bloomIntensity,0,300,"%.0f%%");
  changed|=ImGui::SliderFloat("Bloom spread",&bloomSpread,100,250,"%.0f%%");
+ changed|=ImGui::SliderFloat("Bloom softness",&bloomSoftness,0,100,"%.0f%%");
+ changed|=ImGui::SliderFloat("Chromatic aberration",&caStrength,0,100,"%.0f%%");
  ImGui::Separator();
  changed|=ImGui::Checkbox("Urban Decay / Rockport",&grade);
  changed|=ImGui::SliderFloat("Grade strength",&gradeStrength,0,100,"%.0f%%");
@@ -240,7 +242,7 @@ BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
   enabled=GetPrivateProfileIntW(L"Enhanced",L"Enabled",1,ini)!=0;grade=GetPrivateProfileIntW(L"Enhanced",L"UrbanDecay",0,ini)!=0;
   shutter=readf(L"ShutterSpeed",50,0,100);cap=readf(L"MaxTravel",96,8,192);mask=readf(L"MaskRejection",0,0,100);
   gradeStrength=readf(L"GradeStrength",65,0,100);saturation=readf(L"Saturation",73,0,150);contrast=readf(L"Contrast",30,0,100);temp=readf(L"Temperature",-75,-100,100);
-  bloomIntensity=readf(L"BloomIntensity",100,0,300);bloomSpread=readf(L"BloomSpread",100,100,250);
+  bloomIntensity=readf(L"BloomIntensity",100,0,300);bloomSpread=readf(L"BloomSpread",100,100,250);bloomSoftness=readf(L"BloomSoftness",0,0,100);caStrength=readf(L"ChromaticAberration",0,0,100);
   reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipeline);
   reshade::register_event<reshade::addon_event::destroy_device>(destroy_device);

@@ -11,3 +11,6 @@ User log showed 4065 generated blur passes, zero enhanced composites, 2897 bloom
 
 ## v0.1.2 — Windy City compatibility candidate
 Clean v0.1.1 probe capture (9 complete 1920x1080 frames) confirms PS/VS pairs F107EB20/65F52AC1, FD0F3B06/18200340, 87A99298/7CB5B569. Match exact pairs and native resource identities. Separate shader binaries match Windy City named interpolants; do not use base-game tonemapping on Windy City. Windy bloom reconstructs native PQ LUT mapping, exposure, dither and linear output, with optional intensity/spread changes; default 100/100 still bypasses replacement. Native motion and composite remain available if validation fails. No DLSS changes; test with DLSS disabled first. GPU output not yet validated.
+
+## v0.1.3 — bloom and lens experiment
+BloomSoftness 0–100 adds a normalized wide lobe to existing HDR bloom sampling. CA 0–100 applies subtle radial red/blue separation to scene color before native-style tone mapping, not to HUD. Separate vanilla and Windy City replacements retained; all new controls default zero and 100/100 bloom still bypasses replacement when CA/softness are off. Windy City tone reconstruction remains experimental, so verify neutral lighting by comparing with all bloom/CA controls reset. No motion changes, no WDDLSS or RTSS hooks changed.
