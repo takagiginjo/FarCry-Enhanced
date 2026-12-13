@@ -1,0 +1,58 @@
+name: Build Watch Dogs DLSS Compatibility
+on:
+  push:
+    branches: [watchdogs-probe]
+    paths: ['watchdogs-dlss-compat/**', '.github/workflows/build-watchdogs-dlss-compat.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch ReShade API 20 and NGX SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git reshade
+          if ($LASTEXITCODE -ne 0) { throw 'ReShade clone failed' }
+          git -C reshade submodule update --init --depth 1 deps/imgui
+          if ($LASTEXITCODE -ne 0) { throw 'ImGui checkout failed' }
+          git init ngx
+          git -C ngx remote add origin https://github.com/NVIDIA/DLSS.git
+          git -C ngx sparse-checkout init --cone
+          git -C ngx sparse-checkout set include lib/Windows_x86_64/x64
+          git -C ngx fetch --depth 1 --filter=blob:none origin 9981c6350dc58c0ce21f024fd65e31e851c31689
+          if ($LASTEXITCODE -ne 0) { throw 'NGX fetch failed' }
+          git -C ngx checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'NGX checkout failed' }
+      - name: Compile compatibility addon
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inc=(Resolve-Path reshade/include).Path
+          $imgui=(Resolve-Path reshade/deps/imgui).Path
+          $ngx=(Resolve-Path ngx/include).Path
+          $lib=(Resolve-Path ngx/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib).Path
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars=Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+          Push-Location watchdogs-dlss-compat
+          try {
+            $cmd='call "'+$vcvars+'" && rc /nologo /fo version.res version.rc && cl /nologo /LD /EHsc /O2 /MD /W3 /std:c++20 /D_CRT_SECURE_NO_WARNINGS /I"'+$inc+'" /I"'+$imgui+'" /I"'+$ngx+'" wddlss.cpp /link /OUT:wddlss.addon64 version.res "'+$lib+'" user32.lib advapi32.lib d3dcompiler.lib'
+            & cmd.exe /d /c $cmd
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path wddlss.addon64)) { throw 'WDDLSS compile failed' }
+          } finally { Pop-Location }
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage/bin | Out-Null
+          Copy-Item watchdogs-dlss-compat/wddlss.addon64 stage/bin/
+          Copy-Item watchdogs-dlss-compat/README.md,watchdogs-dlss-compat/LICENSE stage/
+          Compress-Archive -Path stage/* -DestinationPath WDDLSS-Disrupt-Compat-v1.2.4.1.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WDDLSS-Disrupt-Compat-v1.2.4.1
+          path: WDDLSS-Disrupt-Compat-v1.2.4.1.zip
+          if-no-files-found: error
