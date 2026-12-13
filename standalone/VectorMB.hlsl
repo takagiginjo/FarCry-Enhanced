@@ -76,6 +76,37 @@ float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float
     }
     return weight>1e-5?sum/weight:fallback;
 }
+// A bounded incoming-motion gather at depth discontinuities. It does not
+// replace stationary weapon vectors with camera motion, or disable rejection.
+float3 blendMotionEdge(float3 base,float2 uv,uint2 ms,uint2 ds,uint2 ss,float2 v,float z){
+    if(Native.y<=0||Params.z<=0||!validDepth(z))return base;
+    float plane=planeDepth(z),scale=max(abs(plane),1e-6);
+    float3 accum=0;float total=0;
+    const int2 offsets[8]={int2(-1,0),int2(1,0),int2(0,-1),int2(0,1),int2(-1,-1),int2(1,-1),int2(-1,1),int2(1,1)};
+    [unroll]for(int i=0;i<8;i++){
+        float2 delta=float2(offsets[i])*1.5/float2(ms);
+        float2 q=uv+delta;
+        if(any(q<=0)||any(q>=1))continue;
+        float zd=depthAt(q,ds);
+        if(!validDepth(zd))continue;
+        float dp=planeDepth(zd);
+        float discontinuity=smoothstep(.025,.15,abs(dp-plane)/max(scale,abs(dp)));
+        if(discontinuity<.001)continue;
+        float2 nv=velocity(q,ms);
+        if(!all(isfinite(nv)))continue;
+        float2 rel=nv-v;
+        float2 travel=rel*min(1,(Extra.z*Params.y/1080)/max(length(rel),.001))*saturate(Params.z);
+        float len=length(travel);
+        if(len<.5)continue;
+        float2 dpix=delta*Params.xy;
+        float along=abs(dot(dpix,travel/len));
+        float lateral=length(dpix-dot(dpix,travel/len)*(travel/len));
+        float hit=(1-smoothstep(.5,1.75,lateral))* (1-smoothstep(len*.5,len*.5+1.0,along));
+        float weight=hit*discontinuity;
+        accum+=Scene.Load(int3(pixel(q,ss),0)).rgb*weight;total+=weight;
+    }
+    return total>1e-5?lerp(base,accum/total,saturate(Native.y)*.4*saturate(total)):base;
+}
 float4 Blur(float4 pos){
     int2 p=int2(pos.xy);
     float4 center=Scene.Load(int3(p,0));
@@ -101,7 +132,7 @@ float4 Blur(float4 pos){
     float cap=Extra.z*Params.y/1080;
     float2 travel=v*min(1,cap/max(speed,.001))*saturate(Params.z);
     float distance=length(travel);
-    if(distance<.35&&Params.w<3.5)return center;
+    if(distance<.35&&Params.w<3.5)return float4(blendMotionEdge(center.rgb,uv,ms,ds,ss,v,z),center.a);
     float plane=planeDepth(z);
     float2 grad=Reject.x>0?depthSlope(uv,ds,plane):float2(0,0);
     float2 px=1.0/float2(ds);
@@ -140,12 +171,12 @@ float4 Blur(float4 pos){
     }
     float accepted=saturate(total/max(possible,.001));
     if(Params.w>3.5)return float4(1-accepted,accepted,0,center.a);
-    if(total<.001)return center;
+    if(total<.001)return float4(blendMotionEdge(center.rgb,uv,ms,ds,ss,v,z),center.a);
     // Fade only if the usable shutter interval is extremely sparse. No blanket
     // per-pixel edge veto, double attenuation or fixed 85% blend ceiling.
     float coverage=smoothstep(.06,.40,accepted);
     float amount=smoothstep(.35,1.5,distance)*coverage;
-    return float4(lerp(center.rgb,sum/total,amount),center.a);
+    return float4(blendMotionEdge(lerp(center.rgb,sum/total,amount),uv,ms,ds,ss,v,z),center.a);
 }
 
 // Rockport-inspired SDR look, not a recreation of the earlier NFS preset.
