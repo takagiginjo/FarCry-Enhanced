@@ -33,6 +33,7 @@ std::recursive_mutex mutex;
 thread_local bool busy=false;
 // Startup-only diagnostic mode, default zero preserves all effects.
 unsigned rtss_mode=0;
+unsigned rtss_mask=0; // 1 private motion generation, 2 composite, 4 bloom/CA
 struct Guard{Guard(){busy=true;}~Guard(){busy=false;}};
 struct State{
  std::unordered_map<uint64_t,uint32_t> hashes;
@@ -127,7 +128,9 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
  uint32_t raw_hash=b->second,h=family(raw_hash);const bool wc=windy(raw_hash);
  if(h!=MOTION&&h!=COMPOSITE&&h!=BLOOM)return false;
  if(wc&&++s.wc_seen==1)log("[Disrupt Enhanced] Windy City shader family detected (v0.1.3)");
- if(h==MOTION){s.ready=false;s.half_id.Reset();s.source_id.Reset();if(!enabled)return false;}
+ if(h==MOTION){s.ready=false;s.half_id.Reset();s.source_id.Reset();if(!enabled||(rtss_mask&1))return false;}
+ if(h==COMPOSITE&&(rtss_mask&2)){s.ready=false;return false;}
+ if(h==BLOOM&&(rtss_mask&4))return false;
  if(h==COMPOSITE&&(!enabled||!s.ready)&&!grade)return false;
  if(h==BLOOM&&bloomIntensity==100&&bloomSpread==100&&bloomSoftness==0&&caStrength==0)return false;
  auto* ctx=reinterpret_cast<ID3D11DeviceContext*>(cl->get_native());
@@ -213,7 +216,7 @@ void present(reshade::api::effect_runtime* r){
 void overlay(reshade::api::effect_runtime*){
  if(!imgui_function_table_instance())return;
  std::lock_guard lock(mutex);bool changed=false;
- ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.4 | RTSS diagnostic");
+ ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.5 | RTSS pass diagnostic");
  ImGui::Text("Full blur: %llu | Composites: %llu",ggen,gcomp);
  ImGui::Text("Bloom: %llu | Skips: %llu | %ux%u",gbloom,gskip,gw,gh);
  changed|=ImGui::Checkbox("Vector Motion Blur",&enabled);
@@ -242,11 +245,12 @@ BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
   if(!reshade::register_addon(m))return FALSE;
   GetModuleFileNameW(m,ini,MAX_PATH);auto* slash=wcsrchr(ini,L'\\');if(!slash)return FALSE;wcscpy_s(slash+1,MAX_PATH-(slash+1-ini),L"WatchDogs-Enhanced.ini");
   rtss_mode=std::min(4u,GetPrivateProfileIntW(L"Enhanced",L"RTSSDiagnosticMode",0,ini));
+  rtss_mask=GetPrivateProfileIntW(L"Enhanced",L"RTSSPassBypass",0,ini)&7u;
   enabled=GetPrivateProfileIntW(L"Enhanced",L"Enabled",1,ini)!=0;grade=GetPrivateProfileIntW(L"Enhanced",L"UrbanDecay",0,ini)!=0;
   shutter=readf(L"ShutterSpeed",50,0,100);cap=readf(L"MaxTravel",96,8,192);mask=readf(L"MaskRejection",0,0,100);
   gradeStrength=readf(L"GradeStrength",65,0,100);saturation=readf(L"Saturation",73,0,150);contrast=readf(L"Contrast",30,0,100);temp=readf(L"Temperature",-75,-100,100);
   bloomIntensity=readf(L"BloomIntensity",100,0,300);bloomSpread=readf(L"BloomSpread",100,100,250);bloomSoftness=readf(L"BloomSoftness",0,0,100);caStrength=readf(L"ChromaticAberration",0,0,100);
-  char rtss_msg[100];sprintf_s(rtss_msg,"[Disrupt RTSS diagnostic] Mode=%u",rtss_mode);log(rtss_msg);
+  char rtss_msg[100];sprintf_s(rtss_msg,"[Disrupt RTSS diagnostic] Mode=%u PassBypass=%u",rtss_mode,rtss_mask);log(rtss_msg);
   if(rtss_mode>=4)return TRUE;
   reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipeline);
