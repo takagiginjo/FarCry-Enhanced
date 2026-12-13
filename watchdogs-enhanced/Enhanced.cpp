@@ -1,0 +1,229 @@
+// Standalone Watch Dogs Enhanced v0.1.0, DX11 / ReShade API 20.
+// Native pass identification from user DisruptShaderDumps. No NGX or game file changes.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+#include <wrl/client.h>
+#define ImTextureID ImU64
+#include <imgui.h>
+#include <reshade.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <mutex>
+#include <unordered_map>
+#include "MotionBytecode.h"
+#include "CompositeBytecode.h"
+#include "BloomBytecode.h"
+using Microsoft::WRL::ComPtr;
+namespace ra=reshade::api;
+namespace {
+constexpr uint32_t MOTION=0x8032AD49,COMPOSITE=0xE29C3783,BLOOM=0x6E94A097;
+constexpr uint32_t MOTION_VS=0x7CF9B829,COMPOSITE_VS=0xCD68ED56,BLOOM_VS=0x43007CBC;
+std::recursive_mutex mutex;
+thread_local bool busy=false;
+struct Guard{Guard(){busy=true;}~Guard(){busy=false;}};
+struct State{
+ std::unordered_map<uint64_t,uint32_t> hashes;
+ std::unordered_map<ra::command_list*,uint32_t> bound;
+ ComPtr<ID3D11PixelShader> motion,composite,bloom;
+ ComPtr<ID3D11Buffer> settings;
+ ComPtr<ID3D11Texture2D> full;
+ ComPtr<ID3D11RenderTargetView> full_rt;
+ ComPtr<ID3D11ShaderResourceView> full_srv;
+ ComPtr<ID3D11Resource> half_id,source_id;
+ UINT w=0,h=0;DXGI_FORMAT fmt=DXGI_FORMAT_UNKNOWN;
+ uint64_t frames=0,generated=0,composited=0,bloomed=0,skips=0;
+ bool ready=false;
+};
+std::unordered_map<ra::device*,State> states;
+bool enabled=true,grade=false;
+float shutter=50,cap=96,mask=0,gradeStrength=65,saturation=73,contrast=30,temp=-75,bloomIntensity=100,bloomSpread=100;
+bool dirty=false;ULONGLONG edited=0;wchar_t ini[MAX_PATH]{};
+uint64_t ggen=0,gcomp=0,gbloom=0,gskip=0;UINT gw=0,gh=0;
+void log(const char* s){reshade::log::message(reshade::log::level::info,s);}
+float readf(const wchar_t* k,float def,float lo,float hi){
+ wchar_t b[64],f[32];swprintf_s(f,L"%.3f",def);GetPrivateProfileStringW(L"Enhanced",k,f,b,64,ini);
+ wchar_t* end=nullptr;float v=wcstof(b,&end);return end!=b&&std::isfinite(v)?std::clamp(v,lo,hi):def;
+}
+void writef(const wchar_t* k,float v){wchar_t b[64];swprintf_s(b,L"%.3f",v);WritePrivateProfileStringW(L"Enhanced",k,b,ini);}
+void save(){
+ WritePrivateProfileStringW(L"Enhanced",L"Enabled",enabled?L"1":L"0",ini);
+ WritePrivateProfileStringW(L"Enhanced",L"UrbanDecay",grade?L"1":L"0",ini);
+ writef(L"ShutterSpeed",shutter);writef(L"MaxTravel",cap);writef(L"MaskRejection",mask);
+ writef(L"GradeStrength",gradeStrength);writef(L"Saturation",saturation);writef(L"Contrast",contrast);writef(L"Temperature",temp);
+ writef(L"BloomIntensity",bloomIntensity);writef(L"BloomSpread",bloomSpread);dirty=false;
+}
+uint32_t crc(const void* d,size_t n){uint32_t x=~0u;auto p=static_cast<const unsigned char*>(d);while(n--){x^=*p++;for(int k=0;k<8;++k)x=(x>>1)^((0u-(x&1u))&0xedb88320u);}return ~x;}
+void init_pipeline(ra::device* d,ra::pipeline_layout,uint32_t n,const ra::pipeline_subobject* so,ra::pipeline p){
+ if(busy||d->get_api()!=ra::device_api::d3d11)return;
+ for(uint32_t i=0;i<n;++i){
+  if(so[i].type!=ra::pipeline_subobject_type::pixel_shader&&so[i].type!=ra::pipeline_subobject_type::vertex_shader)continue;
+  if(!so[i].count||!so[i].data)continue;auto& s=*static_cast<const ra::shader_desc*>(so[i].data);
+  if(!s.code||!s.code_size)continue;
+  uint32_t h=crc(s.code,s.code_size);
+  if(h!=MOTION&&h!=COMPOSITE&&h!=BLOOM&&h!=MOTION_VS&&h!=COMPOSITE_VS&&h!=BLOOM_VS)continue;
+  std::lock_guard lock(mutex);states[d].hashes[p.handle]=h;
+ }
+}
+void destroy_pipeline(ra::device* d,ra::pipeline p){std::lock_guard lock(mutex);auto i=states.find(d);if(i!=states.end())i->second.hashes.erase(p.handle);}
+void destroy_device(ra::device* d){std::lock_guard lock(mutex);states.erase(d);}
+void destroy_command_list(ra::command_list* cl){std::lock_guard lock(mutex);for(auto& kv:states)kv.second.bound.erase(cl);}
+void bind_pipeline(ra::command_list* cl,ra::pipeline_stage stages,ra::pipeline p){
+ if(busy||cl->get_device()->get_api()!=ra::device_api::d3d11||!(static_cast<uint32_t>(stages)&static_cast<uint32_t>(ra::pipeline_stage::pixel_shader)))return;
+ std::lock_guard lock(mutex);auto i=states.find(cl->get_device());if(i==states.end())return;
+ auto h=i->second.hashes.find(p.handle);i->second.bound[cl]=h==i->second.hashes.end()?0:h->second;
+}
+uint32_t hash(State& s,IUnknown* p){auto i=s.hashes.find(reinterpret_cast<uint64_t>(p));return i==s.hashes.end()?0:i->second;}
+bool texture(ID3D11Resource* r,D3D11_TEXTURE2D_DESC& d){ComPtr<ID3D11Texture2D> t;if(!r||FAILED(r->QueryInterface(IID_PPV_ARGS(t.GetAddressOf()))))return false;t->GetDesc(&d);return d.ArraySize==1&&d.MipLevels==1&&d.SampleDesc.Count==1;}
+bool view(ID3D11ShaderResourceView* v,ComPtr<ID3D11Resource>& r,D3D11_TEXTURE2D_DESC& d){
+ if(!v)return false;D3D11_SHADER_RESOURCE_VIEW_DESC sd{};v->GetDesc(&sd);if(sd.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D||sd.Texture2D.MostDetailedMip!=0)return false;
+ v->GetResource(r.GetAddressOf());return texture(r.Get(),d);
+}
+bool sizeeq(const D3D11_TEXTURE2D_DESC& a,const D3D11_TEXTURE2D_DESC& b){return a.Width==b.Width&&a.Height==b.Height;}
+bool cbsize(ID3D11Buffer* b,UINT n){if(!b)return false;D3D11_BUFFER_DESC d{};b->GetDesc(&d);return d.ByteWidth>=n;}
+bool prepare(State& s,ID3D11Device* d,UINT h){
+ if(!s.settings){D3D11_BUFFER_DESC bd{};bd.ByteWidth=48;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;if(FAILED(d->CreateBuffer(&bd,nullptr,s.settings.GetAddressOf())))return false;}
+ if(h==MOTION&&!s.motion&&FAILED(d->CreatePixelShader(g_Motion,sizeof(g_Motion),nullptr,s.motion.GetAddressOf())))return false;
+ if(h==COMPOSITE&&!s.composite&&FAILED(d->CreatePixelShader(g_Composite,sizeof(g_Composite),nullptr,s.composite.GetAddressOf())))return false;
+ if(h==BLOOM&&!s.bloom&&FAILED(d->CreatePixelShader(g_Bloom,sizeof(g_Bloom),nullptr,s.bloom.GetAddressOf())))return false;
+ return true;
+}
+bool allocate(State& s,ID3D11Device* d,UINT w,UINT h,DXGI_FORMAT f){
+ if(s.full_srv&&s.w==w&&s.h==h&&s.fmt==f)return true;
+ s.full_srv.Reset();s.full_rt.Reset();s.full.Reset();s.ready=false;
+ D3D11_TEXTURE2D_DESC td{};td.Width=w;td.Height=h;td.MipLevels=td.ArraySize=td.SampleDesc.Count=1;td.Format=f;td.Usage=D3D11_USAGE_DEFAULT;td.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+ if(FAILED(d->CreateTexture2D(&td,nullptr,s.full.GetAddressOf()))||
+    FAILED(d->CreateRenderTargetView(s.full.Get(),nullptr,s.full_rt.GetAddressOf()))||
+    FAILED(d->CreateShaderResourceView(s.full.Get(),nullptr,s.full_srv.GetAddressOf())))return false;
+ s.w=w;s.h=h;s.fmt=f;return true;
+}
+void replay(ID3D11DeviceContext* ctx,UINT count,UINT first,INT base,bool indexed){
+ if(indexed)ctx->DrawIndexed(count,first,base);else ctx->Draw(count,first);
+}
+bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,UINT firstinst,bool indexed){
+ if(busy||instances!=1||firstinst!=0||count<3||count>6||cl->get_device()->get_api()!=ra::device_api::d3d11)return false;
+ std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
+ auto& s=it->second;auto b=s.bound.find(cl);if(b==s.bound.end())return false;
+ uint32_t h=b->second;
+ if(h!=MOTION&&h!=COMPOSITE&&h!=BLOOM)return false;
+ if(h==MOTION){s.ready=false;s.half_id.Reset();s.source_id.Reset();if(!enabled)return false;}
+ if(h==COMPOSITE&&(!enabled||!s.ready))return false;
+ if(h==BLOOM&&bloomIntensity==100&&bloomSpread==100)return false;
+ auto* ctx=reinterpret_cast<ID3D11DeviceContext*>(cl->get_native());
+ if(!ctx||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
+ Guard guard;
+ ComPtr<ID3D11PixelShader> ps;ID3D11ClassInstance* classes[256]{};UINT nc=256;
+ ctx->PSGetShader(ps.GetAddressOf(),classes,&nc);for(UINT i=0;i<std::min(nc,256u);++i)if(classes[i])classes[i]->Release();
+ ComPtr<ID3D11VertexShader> vs;ctx->VSGetShader(vs.GetAddressOf(),nullptr,nullptr);
+ if(nc||hash(s,ps.Get())!=h||hash(s,vs.Get())!=(h==MOTION?MOTION_VS:h==COMPOSITE?COMPOSITE_VS:BLOOM_VS)){++s.skips;return false;}
+ ComPtr<ID3D11RenderTargetView> rt[8];ID3D11RenderTargetView* raw[8]{};ComPtr<ID3D11DepthStencilView> dsv;
+ ctx->OMGetRenderTargets(8,raw,dsv.GetAddressOf());for(int i=0;i<8;++i)rt[i].Attach(raw[i]);
+ if(!rt[0]||dsv){++s.skips;return false;}for(int i=1;i<8;++i)if(rt[i]){++s.skips;return false;}
+ ComPtr<ID3D11Resource> target;rt[0]->GetResource(target.GetAddressOf());D3D11_TEXTURE2D_DESC td{};
+ D3D11_RENDER_TARGET_VIEW_DESC rv{};rt[0]->GetDesc(&rv);
+ if(!texture(target.Get(),td)||rv.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D||rv.Texture2D.MipSlice)return false;
+ D3D11_VIEWPORT vp{};UINT vn=1;ctx->RSGetViewports(&vn,&vp);
+ if(vn!=1||vp.TopLeftX!=0||vp.TopLeftY!=0||vp.Width!=float(td.Width)||vp.Height!=float(td.Height))return false;
+ ComPtr<ID3D11ShaderResourceView> sr[5];ID3D11ShaderResourceView* raws[5]{};ctx->PSGetShaderResources(0,5,raws);for(int i=0;i<5;++i)sr[i].Attach(raws[i]);
+ ComPtr<ID3D11Resource> r0,r1,r2;D3D11_TEXTURE2D_DESC d0{},d1{},d2{};
+ if(!view(sr[0].Get(),r0,d0)||!view(sr[1].Get(),r1,d1))return false;
+ ComPtr<ID3D11Buffer> b0,b1,old13;ctx->PSGetConstantBuffers(0,1,b0.GetAddressOf());ctx->PSGetConstantBuffers(1,1,b1.GetAddressOf());ctx->PSGetConstantBuffers(13,1,old13.GetAddressOf());
+ ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());
+ if(h==MOTION){
+  if(!view(sr[2].Get(),r2,d2)||!sizeeq(d0,d1)||!sizeeq(d1,d2)||d0.Format!=DXGI_FORMAT_R24G8_TYPELESS||d1.Format!=DXGI_FORMAT_B8G8R8A8_TYPELESS||d2.Format!=DXGI_FORMAT_R16G16_FLOAT||
+     td.Width*2!=d1.Width||td.Height*2!=d1.Height||td.Format!=DXGI_FORMAT_B8G8R8A8_TYPELESS||!cbsize(b0.Get(),256)||!cbsize(b1.Get(),688)){++s.skips;return false;}
+  if(rv.Format!=DXGI_FORMAT_B8G8R8A8_UNORM&&rv.Format!=DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)return false;
+  // Skip unusual raster/blend states; avoid incomplete private output.
+  ComPtr<ID3D11RasterizerState> rs;ctx->RSGetState(rs.GetAddressOf());if(rs){D3D11_RASTERIZER_DESC rd{};rs->GetDesc(&rd);if(rd.ScissorEnable)return false;}
+  ComPtr<ID3D11BlendState> blend;FLOAT bf[4]{};UINT sm=0;ctx->OMGetBlendState(blend.GetAddressOf(),bf,&sm);
+  if(blend){D3D11_BLEND_DESC bd{};blend->GetDesc(&bd);if(bd.RenderTarget[0].BlendEnable||bd.RenderTarget[0].RenderTargetWriteMask!=D3D11_COLOR_WRITE_ENABLE_ALL)return false;}
+  if(sm!=0xffffffffu)return false;
+  if(!prepare(s,dev.Get(),h)||!allocate(s,dev.Get(),d1.Width,d1.Height,rv.Format))return false;
+ }else if(h==COMPOSITE){
+  if(r0.Get()!=s.half_id.Get()||r1.Get()!=s.source_id.Get()||!sizeeq(td,d1)||d1.Width!=s.w||d1.Height!=s.h||td.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||!cbsize(b0.Get(),688)){++s.skips;return false;}
+  if(!prepare(s,dev.Get(),h))return false;
+ }else{
+  if(!view(sr[2].Get(),r2,d2)||!sizeeq(td,d1)||!sizeeq(td,d2)||d0.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||d2.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||td.Format!=DXGI_FORMAT_B8G8R8A8_TYPELESS||!cbsize(b0.Get(),240)||!sr[3]||!sr[4]){++s.skips;return false;}
+  D3D11_SHADER_RESOURCE_VIEW_DESC lut{};sr[3]->GetDesc(&lut);if(lut.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE3D)return false;
+  if(!prepare(s,dev.Get(),h))return false;
+ }
+ const float params[12]={shutter/100,cap*float(h==MOTION?d1.Height:td.Height)/1080,mask/100,0,
+     grade?gradeStrength/100:0,saturation/100,contrast/100,temp/100,bloomIntensity/100,bloomSpread/100,0,0};
+ ctx->UpdateSubresource(s.settings.Get(),0,nullptr,params,0,0);ID3D11Buffer* cb=s.settings.Get();ctx->PSSetConstantBuffers(13,1,&cb);
+ if(h==MOTION){
+  // Replay original fullscreen quad using native vertex shader & matrices.
+  // Redirect only our private draw. Native half-res pass runs afterward.
+  auto fullvp=vp;fullvp.Width=float(d1.Width);fullvp.Height=float(d1.Height);
+  ID3D11RenderTargetView* frt=s.full_rt.Get();ctx->OMSetRenderTargets(1,&frt,nullptr);ctx->RSSetViewports(1,&fullvp);
+  ctx->PSSetShader(s.motion.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
+  ID3D11RenderTargetView* original=rt[0].Get();ctx->OMSetRenderTargets(1,&original,nullptr);ctx->RSSetViewports(1,&vp);
+  s.half_id=target;s.source_id=r1;s.ready=true;
+  if(++s.generated==1)log("[Disrupt Enhanced] First full-render-resolution 32-tap motion pass");
+ }else if(h==COMPOSITE){
+  ID3D11ShaderResourceView* replacement=s.full_srv.Get();ctx->PSSetShaderResources(0,1,&replacement);
+  ctx->PSSetShader(s.composite.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
+  replacement=sr[0].Get();ctx->PSSetShaderResources(0,1,&replacement);
+  s.ready=false;if(++s.composited==1)log("[Disrupt Enhanced] First native pre-HUD composite replacement");
+ }else{
+  ctx->PSSetShader(s.bloom.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
+  if(++s.bloomed==1)log("[Disrupt Enhanced] First native bloom override");
+ }
+ ctx->PSSetShader(ps.Get(),nullptr,0);cb=old13.Get();ctx->PSSetConstantBuffers(13,1,&cb);
+ return h!=MOTION;
+}
+bool draw(ra::command_list* c,uint32_t n,uint32_t i,uint32_t f,uint32_t fi){return process(c,n,i,f,0,fi,false);}
+bool draw_indexed(ra::command_list* c,uint32_t n,uint32_t i,uint32_t f,int32_t b,uint32_t fi){return process(c,n,i,f,b,fi,true);}
+void present(reshade::api::effect_runtime* r){
+ if(r->get_device()->get_api()!=ra::device_api::d3d11)return;
+ std::lock_guard lock(mutex);auto it=states.find(r->get_device());if(it==states.end())return;auto& s=it->second;
+ s.ready=false;s.half_id.Reset();s.source_id.Reset();
+ ggen=s.generated;gcomp=s.composited;gbloom=s.bloomed;gskip=s.skips;gw=s.w;gh=s.h;
+ if(++s.frames%300==0){char b[200];sprintf_s(b,"[Disrupt Enhanced] frames=%llu full=%llu composite=%llu bloom=%llu skips=%llu size=%ux%u",s.frames,s.generated,s.composited,s.bloomed,s.skips,s.w,s.h);log(b);}
+ if(dirty&&GetTickCount64()-edited>500)save();
+}
+void overlay(reshade::api::effect_runtime*){
+ std::lock_guard lock(mutex);bool changed=false;
+ ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.0 | Disrupt Lab");
+ ImGui::Text("Full blur: %llu | Composites: %llu",ggen,gcomp);
+ ImGui::Text("Bloom: %llu | Skips: %llu | %ux%u",gbloom,gskip,gw,gh);
+ changed|=ImGui::Checkbox("Vector Motion Blur",&enabled);
+ changed|=ImGui::SliderFloat("Shutter speed",&shutter,0,100,"%.0f%%");
+ changed|=ImGui::SliderFloat("Maximum travel (1080p px)",&cap,8,192,"%.0f");
+ changed|=ImGui::SliderFloat("Native mask rejection",&mask,0,100,"%.0f%%");
+ ImGui::Separator();
+ changed|=ImGui::SliderFloat("Bloom intensity",&bloomIntensity,0,300,"%.0f%%");
+ changed|=ImGui::SliderFloat("Bloom spread",&bloomSpread,100,250,"%.0f%%");
+ ImGui::Separator();
+ changed|=ImGui::Checkbox("Urban Decay / Rockport",&grade);
+ changed|=ImGui::SliderFloat("Grade strength",&gradeStrength,0,100,"%.0f%%");
+ changed|=ImGui::SliderFloat("Saturation",&saturation,0,150,"%.0f%%");
+ changed|=ImGui::SliderFloat("Contrast",&contrast,0,100,"%.0f%%");
+ changed|=ImGui::SliderFloat("Temperature",&temp,-100,100,"%.0f%%");
+ ImGui::TextUnformatted("Native Motion Blur must be enabled. Grade uses enhanced composite.");
+ if(changed){dirty=true;edited=GetTickCount64();}
+}
+}
+extern "C" __declspec(dllexport) const char* NAME="Watch Dogs Enhanced";
+extern "C" __declspec(dllexport) const char* DESCRIPTION="Native motion blur, bloom and Urban Decay.";
+BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
+ if(reason==DLL_PROCESS_ATTACH){
+  if(!reshade::register_addon(m))return FALSE;
+  GetModuleFileNameW(m,ini,MAX_PATH);auto* slash=wcsrchr(ini,L'\\');if(!slash)return FALSE;wcscpy_s(slash+1,MAX_PATH-(slash+1-ini),L"WatchDogs-Enhanced.ini");
+  enabled=GetPrivateProfileIntW(L"Enhanced",L"Enabled",1,ini)!=0;grade=GetPrivateProfileIntW(L"Enhanced",L"UrbanDecay",0,ini)!=0;
+  shutter=readf(L"ShutterSpeed",50,0,100);cap=readf(L"MaxTravel",96,8,192);mask=readf(L"MaskRejection",0,0,100);
+  gradeStrength=readf(L"GradeStrength",65,0,100);saturation=readf(L"Saturation",73,0,150);contrast=readf(L"Contrast",30,0,100);temp=readf(L"Temperature",-75,-100,100);
+  bloomIntensity=readf(L"BloomIntensity",100,0,300);bloomSpread=readf(L"BloomSpread",100,100,250);
+  reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
+  reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipeline);
+  reshade::register_event<reshade::addon_event::destroy_device>(destroy_device);
+  reshade::register_event<reshade::addon_event::destroy_command_list>(destroy_command_list);
+  reshade::register_event<reshade::addon_event::bind_pipeline>(bind_pipeline);
+  reshade::register_event<reshade::addon_event::draw>(draw);
+  reshade::register_event<reshade::addon_event::draw_indexed>(draw_indexed);
+  reshade::register_event<reshade::addon_event::reshade_present>(present);
+  reshade::register_overlay("Watch Dogs Enhanced",overlay);
+ }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("Watch Dogs Enhanced",overlay);reshade::unregister_addon(m);}
+ return TRUE;
+}
