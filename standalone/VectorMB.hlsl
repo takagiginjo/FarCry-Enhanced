@@ -59,12 +59,21 @@ float motionConfidence(float2 q,float2 v){
 // Independent silhouette guard, only with native linear depth. Large relative
 // depth gaps identify potential foreground/background mixing without assuming
 // a weapon rectangle, absolute depth units, or a particular material ID.
-float silhouetteWeight(float2 uv,uint2 ds,float centerZ){
+float silhouetteWeight(float2 uv,uint2 ds,float centerZ,float2 centerUV){
     if(Native.x<.5||Native.y<=0)return 1;
     float q=depthAt(uv,ds);
     if(!validDepth(q))return 1-saturate(Native.y);
     float ratio=max(centerZ,q)/max(min(centerZ,q),1e-6);
-    return 1-saturate(Native.y)*smoothstep(1.7,3.0,ratio);
+    float separation=smoothstep(1.7,3.0,ratio);
+    // Restore limited cross-layer coverage near a silhouette, rather than
+    // forcing a binary cutout. Farther taps retain nearly full protection.
+    // The feather is measured in output pixels at 1080p reference scale.
+    float softness=saturate(Native.z);
+    float dist=length((uv-centerUV)*Params.xy)/max(Params.y/1080,.001);
+    float feather=1-smoothstep(.5,3.0,dist);
+    float nearWeight=q<centerZ?.48:.36;
+    float residual=softness*lerp(.035,nearWeight,feather);
+    return 1-saturate(Native.y)*separation*(1-residual);
 }
 float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float2 grad,float2 centerUV,float edge,float centerZ,float3 fallback,out float silhouetteCoverage){
     // Manual bilinear sampling avoids dependency on any game sampler state.
@@ -81,7 +90,7 @@ float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float
             // protection only matters around geometry discontinuities.
             if(Reject.w>0.001&&Reject.x>0.001&&edge>0.08)
                 w*=depthConfidence(puv,depthSize,plane,grad,(puv-centerUV)*float2(depthSize),edge);
-            float guard= silhouetteWeight(puv,depthSize,centerZ);
+            float guard= silhouetteWeight(puv,depthSize,centerZ,centerUV);
             silhouetteCoverage+=w*guard;
             w*=guard;
             sum+=Scene.Load(int3(p,0)).rgb*w;weight+=w;

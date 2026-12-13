@@ -71,7 +71,7 @@ struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} };
 bool enabled=true,no_sharpen=true;
 bool native_motion=false;
 float bloom_intensity=100,bloom_radius=100;
-float silhouette_protection=0,ao_intensity=100;
+float silhouette_protection=0,silhouette_softness=75,ao_intensity=100;
 uint64_t gui_ao_count=0;
 bool dedicated_gui=true;
 uint64_t gui_full_count=0,gui_bloom_count=0;bool gui_full_ready=false;
@@ -134,6 +134,7 @@ void save() {
     WritePrivateProfileStringW(L"VectorMB",L"NativeMotion",native_motion?L"1":L"0",ini);
     saveFloat(L"BloomIntensity",bloom_intensity);saveFloat(L"BloomRadius",bloom_radius);
     saveFloat(L"ForegroundProtection",silhouette_protection);
+    saveFloat(L"SilhouetteSoftness",silhouette_softness);
     saveFloat(L"AOIntensity",ao_intensity);
     saveFloat(L"DepthRejection",depth_reject);saveFloat(L"VelocityRejection",velocity_reject);
     saveFloat(L"ColorRejection",color_reject);saveFloat(L"EdgeProtection",edge_protect);
@@ -492,7 +493,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     const float cb[20]={float(td.Width),float(td.Height),shutter/100,diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
         scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
         saturation/100,contrast/100,temperature/100,darkness/100,
-        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,silhouette_protection/100,0,0};
+        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,silhouette_protection/100,silhouette_softness/100,0};
     ctx->UpdateSubresource(s.cb.Get(),0,nullptr,cb,0,0);
     ID3D11Buffer* buffer=s.cb.Get();
     ID3D11ShaderResourceView* resources[]={t0.Get(),use_full?s.full.view.Get():s.motion.view.Get(),s.depth.view.Get()};
@@ -575,20 +576,20 @@ void overlay(ra::effect_runtime*) {
     static bool first=true;
     if(first){first=false;log("[FarCry GUI] Settings callback entered");}
     bool en,ns,rp,pending,nm,full_live; int mode;
-    float bi,br,fp,ai;uint64_t full_frames,bloom_passes,ao_passes;
+    float bi,br,fp,fs,ai;uint64_t full_frames,bloom_passes,ao_passes;
     size_t cache_count,cache_size,dump_count,dump_missing;
     float sh,mt,rs,sa,co,te,da,dr,vr,cr,ep,sx,sy;
     GuiStats stats;
     {
         std::lock_guard lock(mutex);
         en=enabled;ns=no_sharpen;rp=rockport;mode=diagnostic;
-        nm=native_motion;bi=bloom_intensity;br=bloom_radius;fp=silhouette_protection;ai=ao_intensity;ao_passes=gui_ao_count;full_live=gui_full_ready;full_frames=gui_full_count;bloom_passes=gui_bloom_count;
+        nm=native_motion;bi=bloom_intensity;br=bloom_radius;fp=silhouette_protection;fs=silhouette_softness;ai=ao_intensity;ao_passes=gui_ao_count;full_live=gui_full_ready;full_frames=gui_full_count;bloom_passes=gui_bloom_count;
         sh=shutter;mt=max_travel;rs=rockport_strength;sa=saturation;co=contrast;te=temperature;da=darkness;
         dr=depth_reject;vr=velocity_reject;cr=color_reject;ep=edge_protect;sx=scale_x;sy=scale_y;
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.8");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.9");
     ImGui::TextUnformatted("Native TAA / SDR / 100% render scale");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -598,6 +599,8 @@ void overlay(ra::effect_runtime*) {
         changed|=ImGui::Checkbox("Bypass sharpening when effects are off",&ns);
         ImGui::TextUnformatted("32 continuous subpixel shutter samples");
         changed|=ImGui::SliderFloat("Foreground silhouette protection",&fp,0,100,"%.0f%%");
+        changed|=ImGui::SliderFloat("Silhouette softness",&fs,0,100,"%.0f%%");
+        ImGui::TextUnformatted("Softens cutout contours; 0% = original hard guard.");
         ImGui::TextUnformatted("Native motion only; protects large depth boundaries, not a weapon mask.");
         changed|=ImGui::Checkbox("Experimental full-resolution native motion",&nm);
         ImGui::TextUnformatted(nm?(full_live?"Full-resolution motion + linear depth active":"Waiting for inputs / legacy motion fallback"):"Legacy half-resolution motion");
@@ -665,7 +668,7 @@ void overlay(ra::effect_runtime*) {
         std::lock_guard lock(mutex);
         if(changed){
             enabled=en;no_sharpen=ns;rockport=rp;shutter=sh;max_travel=mt;
-            native_motion=nm;bloom_intensity=bi;bloom_radius=br;silhouette_protection=fp;ao_intensity=ai;
+            native_motion=nm;bloom_intensity=bi;bloom_radius=br;silhouette_protection=fp;silhouette_softness=fs;ao_intensity=ai;
             rockport_strength=rs;saturation=sa;contrast=co;temperature=te;darkness=da;
             depth_reject=dr;velocity_reject=vr;color_reject=cr;edge_protect=ep;scale_x=sx;scale_y=sy;
             markEdited();
@@ -699,6 +702,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         native_motion=GetPrivateProfileIntW(L"VectorMB",L"NativeMotion",0,ini)!=0;
         bloom_intensity=readFloat(L"BloomIntensity",100,0,300);bloom_radius=readFloat(L"BloomRadius",100,25,250);
         silhouette_protection=readFloat(L"ForegroundProtection",0,0,100);
+        silhouette_softness=readFloat(L"SilhouetteSoftness",75,0,100);
         ao_intensity=readFloat(L"AOIntensity",100,0,300);
         depth_reject=readFloat(L"DepthRejection",100,0,200);velocity_reject=readFloat(L"VelocityRejection",100,0,200);
         color_reject=readFloat(L"ColorRejection",100,0,200);edge_protect=readFloat(L"EdgeProtection",100,0,100);
