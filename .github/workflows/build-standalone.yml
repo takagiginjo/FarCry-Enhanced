@@ -33,6 +33,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Native motion compile failed' }
           & $fxc.FullName /nologo /T cs_5_0 /E main /Fh "$dir/NativeAOBytecode.h" /Vn g_NativeAO "$dir/NativeAO.hlsl"
           if ($LASTEXITCODE -ne 0) { throw 'Native AO compile failed' }
+          & $fxc.FullName /nologo /T vs_5_0 /E main /Fh "$dir/FullscreenBytecode.h" /Vn g_Fullscreen "$dir/Fullscreen.hlsl"
+          if ($LASTEXITCODE -ne 0) { throw 'Fullscreen VS compile failed' }
           foreach ($entry in @('Combine','Horizontal','Vertical')) {
             & $fxc.FullName /nologo /T ps_5_0 /E $entry /Fh "$dir/Bloom${entry}Bytecode.h" /Vn "g_Bloom$entry" "$dir/NativeBloom.hlsl"
             if ($LASTEXITCODE -ne 0) { throw "Bloom $entry compile failed" }
@@ -56,9 +58,9 @@ jobs:
           New-Item -ItemType Directory -Force stage/bin | Out-Null
           Copy-Item standalone/FarCry-VectorMB.addon64,standalone/FarCry-VectorMB.ini,standalone/DuniaDisassemble.exe,standalone/Disassemble-Dunia.cmd stage/bin/
           Copy-Item standalone/README.md,LICENSE.md stage/
-          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.3.9.zip
+          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.4.0.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry-VectorMB-Standalone-v0.3.9
-          path: FarCry-VectorMB-Standalone-v0.3.9.zip
+          name: FarCry-VectorMB-Standalone-v0.4.0
+          path: FarCry-VectorMB-Standalone-v0.4.0.zip
           if-no-files-found: error
