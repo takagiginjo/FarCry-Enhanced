@@ -75,6 +75,8 @@ struct State {
 std::recursive_mutex mutex;
 std::unordered_map<ra::device*,State> states;
 thread_local bool busy=false;
+// Startup-only diagnostic mode, default zero preserves all effects.
+unsigned rtss_mode=0;
 struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} };
 bool enabled=true,no_sharpen=true;
 bool native_motion=false;
@@ -397,7 +399,7 @@ bool replace_gtao(State& s,ID3D11DeviceContext* ctx,UINT x,UINT y,UINT z){
     return true;
 }
 bool dispatch(ra::command_list* cl,uint32_t x,uint32_t y,uint32_t z) {
-    if(busy)return false;
+    if(busy||rtss_mode>=2)return false;
     std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
     auto& s=it->second;auto bound=s.bound.find(cl);
     if(bound==s.bound.end()||(!s.trace&&bound->second.cs!=MV&&(bound->second.cs!=AO||(ao_intensity==100.f&&!(ao_mode==1&&s.gtao_active&&gtao_softness>0.f)))&&(bound->second.cs!=AO_PRODUCER||ao_mode!=1))||!bound->second.cs)return false;
@@ -545,7 +547,7 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
     return true;
 }
 bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,UINT firstinst,bool indexed) {
-    if(busy)return false;
+    if(busy||rtss_mode>=2)return false;
     std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
     auto& s=it->second;if(s.done&&!s.trace)return false;
     const bool early_candidate=upscale_route&&s.ready&&!s.done&&s.upscale_target;
@@ -719,7 +721,7 @@ void overlay(ra::effect_runtime*) {
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.2 EXP");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.3 RTSS diagnostic");
     ImGui::TextUnformatted("Native TAA / SDR | experimental reduced-scale pre-HUD route");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -838,7 +840,8 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         if(!reshade::register_addon(module))return FALSE;
         GetModuleFileNameW(module,ini,MAX_PATH);
         if(auto* end=wcsrchr(ini,L'\\'))wcscpy_s(end+1,MAX_PATH-(end+1-ini),L"FarCry-VectorMB.ini");
-        gui_enabled=GetPrivateProfileIntW(L"VectorMB",L"EnableGUI",1,ini)!=0;
+        rtss_mode=std::min(4u,GetPrivateProfileIntW(L"VectorMB",L"RTSSDiagnosticMode",0,ini));
+        gui_enabled=rtss_mode==0&&GetPrivateProfileIntW(L"VectorMB",L"EnableGUI",1,ini)!=0;
         dedicated_gui=GetPrivateProfileIntW(L"VectorMB",L"DedicatedGUI",1,ini)!=0;
         upscale_route=GetPrivateProfileIntW(L"VectorMB",L"EarlyDLSSBlur",1,ini)!=0;
         enabled=GetPrivateProfileIntW(L"VectorMB",L"Enabled",1,ini)!=0;
@@ -859,14 +862,18 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         gtao_radius=readFloat(L"GTAORadius",100,25,250);gtao_softness=readFloat(L"GTAOSoftness",60,0,100);edge_blur=readFloat(L"MotionEdgeBlend",50,0,100);
         depth_reject=readFloat(L"DepthRejection",100,0,200);velocity_reject=readFloat(L"VelocityRejection",100,0,200);
         color_reject=readFloat(L"ColorRejection",100,0,200);edge_protect=readFloat(L"EdgeProtection",100,0,100);
+        char rtss_msg[100];sprintf_s(rtss_msg,"[FarCry RTSS diagnostic] Mode=%u",rtss_mode);log(rtss_msg);
+        if(rtss_mode>=4)return TRUE;
         reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
         reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipeline);
         reshade::register_event<reshade::addon_event::destroy_device>(destroy_device);
         reshade::register_event<reshade::addon_event::destroy_command_list>(destroy_command_list);
         reshade::register_event<reshade::addon_event::bind_pipeline>(bind_pipeline);
-        reshade::register_event<reshade::addon_event::dispatch>(dispatch);
-        reshade::register_event<reshade::addon_event::draw>(draw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(draw_indexed);
+        if(rtss_mode<3){
+            reshade::register_event<reshade::addon_event::dispatch>(dispatch);
+            reshade::register_event<reshade::addon_event::draw>(draw);
+            reshade::register_event<reshade::addon_event::draw_indexed>(draw_indexed);
+        }
         reshade::register_event<reshade::addon_event::present>(present);
         if(gui_enabled){reshade::register_overlay(dedicated_gui?enhanced_overlay:nullptr,overlay);gui_registered=true;}
         log(gui_registered?"[FarCry GUI] Settings overlay registered":"[FarCry GUI] Disabled by INI; hotkeys remain available");

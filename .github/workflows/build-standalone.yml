@@ -60,9 +60,9 @@ jobs:
           New-Item -ItemType Directory -Force stage/bin | Out-Null
           Copy-Item standalone/FarCry-VectorMB.addon64,standalone/FarCry-VectorMB.ini,standalone/DuniaDisassemble.exe,standalone/Disassemble-Dunia.cmd stage/bin/
           Copy-Item standalone/README.md,LICENSE.md stage/
-          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.5.2-exp.zip
+          Compress-Archive -Path stage/* -DestinationPath FarCry-VectorMB-Standalone-v0.5.3-rtss.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry-VectorMB-Standalone-v0.5.2-exp
-          path: FarCry-VectorMB-Standalone-v0.5.2-exp.zip
+          name: FarCry-VectorMB-Standalone-v0.5.3-rtss
+          path: FarCry-VectorMB-Standalone-v0.5.3-rtss.zip
           if-no-files-found: error
