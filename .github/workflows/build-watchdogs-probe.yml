@@ -39,9 +39,9 @@ jobs:
           New-Item -ItemType Directory -Force stage/bin | Out-Null
           Copy-Item watchdogs-probe/DisruptProbe.addon64,watchdogs-probe/DisruptDisassemble.exe,watchdogs-probe/Disassemble-Disrupt.cmd stage/bin/
           Copy-Item watchdogs-probe/README.md,watchdogs-probe/LICENSE,watchdogs-probe/LICENSE-FarCry.md stage/
-          Compress-Archive -Path stage/* -DestinationPath DisruptProbe-v0.1.0.zip
+          Compress-Archive -Path stage/* -DestinationPath DisruptProbe-v0.1.1.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: DisruptProbe-v0.1.0
-          path: DisruptProbe-v0.1.0.zip
+          name: DisruptProbe-v0.1.1
+          path: DisruptProbe-v0.1.1.zip
           if-no-files-found: error

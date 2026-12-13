@@ -41,7 +41,10 @@ struct Cached {std::string name;std::vector<uint8_t> bytes;};
 std::unordered_map<uint64_t,Cached> g_cache;
 std::unordered_set<uint64_t> g_written;
 constexpr size_t max_cache=128ull*1024*1024;
-constexpr uint32_t max_records=600;
+constexpr uint32_t max_records=2000;
+constexpr uint32_t max_geometry=96;
+uint32_t g_geometry=0,g_suppressed=0;
+std::unordered_map<uint64_t,unsigned> g_seen_fullscreen;
 int g_capture_index = 0;
 bool g_key_down = false;
 uint32_t g_event = 0;
@@ -135,7 +138,7 @@ void log_view(const char *label, UINT slot, ID3D11View *view)
 	resource->Release();
 }
 
-void queue_constant_buffers(ID3D11DeviceContext *ctx, char stage)
+void queue_constant_buffers(ID3D11DeviceContext *ctx, char stage, bool snapshot=false)
 {
 	ID3D11Buffer *buffers[8] = {};
 	if (stage == 'v') ctx->VSGetConstantBuffers(0, 8, buffers);
@@ -158,7 +161,7 @@ void queue_constant_buffers(ID3D11DeviceContext *ctx, char stage)
 		staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 
 		ID3D11Buffer *staging = nullptr;
-		if (g_capture_constants && g_pending.size()<192 && desc.ByteWidth <= 4096 && SUCCEEDED(dev->CreateBuffer(&staging_desc, nullptr, &staging)))
+		if (snapshot && g_capture_constants && g_pending.size()<192 && desc.ByteWidth <= 4096 && SUCCEEDED(dev->CreateBuffer(&staging_desc, nullptr, &staging)))
 		{
 			ctx->CopyResource(staging, buffers[slot]);
 			g_pending.push_back({ staging, desc.ByteWidth, g_event, stage, slot });
@@ -199,14 +202,20 @@ void record_graphics(command_list *cmd_list, uint32_t vertices, uint32_t instanc
 	// one geometry draw per render target set and pixel shader
 	ID3D11PixelShader *key_ps = nullptr;
 	ctx->PSGetShader(&key_ps, nullptr, nullptr);
-	if (rtvs[3] != nullptr)
-		key = key * 1099511628211ull ^ hash_of(key_ps);
-	if (key_ps != nullptr)
-		key_ps->Release();
-
-	if (fullscreen || g_seen_geometry.insert(key).second)
+	const uint32_t ph=hash_of(key_ps);
+	key = key * 1099511628211ull ^ ph;
+	if (key_ps != nullptr) key_ps->Release();
+	ID3D11VertexShader* key_vs=nullptr;ctx->VSGetShader(&key_vs,nullptr,nullptr);
+	key=key*1099511628211ull^hash_of(key_vs);if(key_vs)key_vs->Release();
+	D3D11_VIEWPORT key_vp{};UINT key_n=1;ctx->RSGetViewports(&key_n,&key_vp);
+	key=key*1099511628211ull^uint64_t(key_vp.Width);key=key*1099511628211ull^uint64_t(key_vp.Height);
+	// Limit repeated tiny quads/lighting draws by shader + target + viewport.
+	// Keep two occurrences so target ping-pong and late composites remain visible.
+	const bool take=fullscreen?g_seen_fullscreen[key]++<2:(g_geometry<max_geometry&&g_seen_geometry.insert(key).second);
+	if(!take)++g_suppressed;
+	if (take)
 	{
-		++g_records;
+		++g_records;if(!fullscreen)++g_geometry;
 		ID3D11VertexShader *vs = nullptr;
 		ID3D11PixelShader *ps = nullptr;
 		ctx->VSGetShader(&vs, nullptr, nullptr);
@@ -236,9 +245,10 @@ void record_graphics(command_list *cmd_list, uint32_t vertices, uint32_t instanc
 			srvs[i]->Release();
 		}
 
-		queue_constant_buffers(ctx, 'v');
-		if (fullscreen)
-			queue_constant_buffers(ctx, 'p');
+		// Reserve expensive readbacks for post-processing and known motion/resolve variants.
+		const bool important=fullscreen&&!dsv&&(vp.Width>=960||ph==0x8032AD49||ph==0xE29C3783||ph==0xF107EB20||ph==0x76CA3073||ph==0x11DB178B||ph==0xFD0F3B06||ph==0x2EA81216||ph==0x6E94A097);
+		queue_constant_buffers(ctx, 'v',important);
+		if (fullscreen) queue_constant_buffers(ctx, 'p',important);
 
 		if (vs != nullptr) vs->Release();
 		if (ps != nullptr) ps->Release();
@@ -333,7 +343,7 @@ void on_present(effect_runtime *runtime)
 	{
 		if (--g_frames_left > 0)
 		{
-			fprintf(g_log, "=== PRESENT records=%u ===\n",g_records);g_records=0;
+			fprintf(g_log, "=== PRESENT records=%u suppressed=%u ===\n",g_records,g_suppressed);g_records=0;g_geometry=0;g_suppressed=0;g_seen_fullscreen.clear();
 			g_seen_geometry.clear();
 			g_seen_offsets.clear();
 			return;
@@ -345,7 +355,7 @@ void on_present(effect_runtime *runtime)
 		flush_buffers(immediate);
 		immediate->Release();
 		g_active.store(false,std::memory_order_relaxed);
-        fprintf(g_log,"END records=%u\n",g_records);dump_cache();
+        fprintf(g_log,"END records=%u suppressed=%u\n",g_records,g_suppressed);dump_cache();
 		fclose(g_log);
 		g_log = nullptr;
 		reshade::log::message(reshade::log::level::info, "wdprobe: capture written");
@@ -358,8 +368,8 @@ void on_present(effect_runtime *runtime)
 		if (g_log == nullptr)
 			return;
 		g_capture_constants=(GetAsyncKeyState(VK_SHIFT)&0x8000)!=0;
-        fprintf(g_log,"Disrupt Probe v0.1.0 CRC32; constants=%d; max records/frame=%u\n",g_capture_constants,max_records);
-        g_records=0;g_frames_left = 3;g_active.store(true,std::memory_order_relaxed);
+        fprintf(g_log,"Disrupt Probe v0.1.1 CRC32; constants=%d; max records/frame=%u\n",g_capture_constants,max_records);
+        g_records=0;g_geometry=0;g_suppressed=0;g_seen_fullscreen.clear();g_frames_left = 3;g_active.store(true,std::memory_order_relaxed);
         reshade::log::message(reshade::log::level::info,"[DisruptProbe] Capture started");
 		g_event = 0;
 		g_seen_geometry.clear();
