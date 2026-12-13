@@ -189,6 +189,7 @@ constexpr unsigned kModels[] = { 0, 10, 11, 12, 13, 5 };
 const char *const kModelNames[] = { "Default", "J (transformer)", "K (transformer)", "L", "M", "E (legacy)" };
 int g_jitter_mode = 0;
 float g_sharpness = 0.0f;
+float g_post_ca = 0.0f; // percent, SR only, after NGX
 float g_jitter_strength = 1.0f;
 int g_sr_border = 2; // render pixels; zero preserves upstream
 float g_mip_offset = -0.5f; // added to log2(render / screen)
@@ -425,10 +426,29 @@ void main(uint3 id : SV_DispatchThreadID)
 // AMD's RCAS filter on the DLSS output, in a reversibly tonemapped space because
 // the image is HDR. With sharpness 0 it only copies and sets alpha to 1.
 const char kSharpenSource[] = R"(
-cbuffer Constants : register(b0) { float Sharpness; float3 Padding; };
+cbuffer Constants : register(b0) { float Sharpness; float PostCA; float2 Padding; };
 Texture2D<float4> Source : register(t0);
 RWTexture2D<float4> Target : register(u0);
 
+// Reconstructed display-size source only. Never write this into NGX history.
+float3 linearSample(float2 p,int2 size){
+    int2 a=int2(floor(p));float2 f=frac(p);
+    int2 hi=size-1;
+    float3 c00=Source.Load(int3(clamp(a,int2(0,0),hi),0)).rgb;
+    float3 c10=Source.Load(int3(clamp(a+int2(1,0),int2(0,0),hi),0)).rgb;
+    float3 c01=Source.Load(int3(clamp(a+int2(0,1),int2(0,0),hi),0)).rgb;
+    float3 c11=Source.Load(int3(clamp(a+int2(1,1),int2(0,0),hi),0)).rgb;
+    return lerp(lerp(c00,c10,f.x),lerp(c01,c11,f.x),f.y);
+}
+float3 lensDelta(int2 p,int2 size,float3 center){
+    if(PostCA<=0)return float3(0,0,0);
+    float2 uv=(float2(p)+.5)/float2(size),r=uv*2-1;
+    float edge=min(min(p.x,size.x-1-p.x),min(p.y,size.y-1-p.y));
+    float fade=smoothstep(0,12*max(1.0,size.y/1080.0),edge);
+    float2 shift=r*dot(r,r)*saturate(PostCA)*1.5*size.y/1080.0*fade;
+    return float3(linearSample(float2(p)+shift,size).r-center.r,0,
+                  linearSample(float2(p)-shift,size).b-center.b);
+}
 float3 Load(int2 p, int2 size)
 {
 	float3 c = max(Source.Load(int3(clamp(p, int2(0, 0), size - 1), 0)).rgb, 0.0);
@@ -445,7 +465,8 @@ void main(uint3 id : SV_DispatchThreadID)
 		return;
 	if (Sharpness <= 0.0)
 	{
-		Target[p] = float4(max(Source.Load(int3(p, 0)).rgb, 0.0), 1.0);
+		float3 center=Source.Load(int3(p,0)).rgb;
+		Target[p] = float4(max(center+lensDelta(p,size,center),0.0),1.0);
 		return;
 	}
 	float3 e = Load(p, size);
@@ -460,7 +481,9 @@ void main(uint3 id : SV_DispatchThreadID)
 	float3 limit = max(-hitLo, hitHi);
 	float lobe = max(-0.1875, min(max(limit.r, max(limit.g, limit.b)), 0.0)) * Sharpness;
 	float3 c = saturate((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0));
-	Target[p] = float4(c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-4), 1.0);
+	float3 result=c/max(1.0-max(c.r,max(c.g,c.b)),1e-4);
+	float3 center=Source.Load(int3(p,0)).rgb;
+	Target[p]=float4(max(result+lensDelta(p,size,center),0.0),1.0);
 }
 )";
 
@@ -1005,7 +1028,7 @@ bool evaluate(ID3D11DeviceContext *context, ID3D11Resource *color)
 // Sharpens (or only copies) the DLSS output into the given view.
 void finish(ID3D11DeviceContext *context, ID3D11UnorderedAccessView *target)
 {
-	const float values[4] = { g_sharpness, 0, 0, 0 };
+	const float values[4] = { g_sharpness, g_upscaling && g_created_late_resolve ? g_post_ca/100.f : 0.f, 0, 0 };
 	context->ClearState();
 	context->UpdateSubresource(g_sharpen_constants, 0, nullptr, values, 0, 0);
 	context->CSSetShader(g_sharpen_shader, nullptr, 0);
@@ -2514,6 +2537,7 @@ void save_settings()
 	reshade::set_config_value(nullptr, "WDDLSS", "MipOffset", g_mip_offset);
 	reshade::set_config_value(nullptr, "WDDLSS", "JitterStrength", g_jitter_strength);
 	reshade::set_config_value(nullptr, "WDDLSS", "SRBorderPixels", g_sr_border);
+	reshade::set_config_value(nullptr, "WDDLSS", "PostDLSSChromaticAberration", g_post_ca);
 }
 
 void set_enabled(bool enabled)
@@ -2704,6 +2728,8 @@ void draw_settings(effect_runtime *)
 		save_settings();
 	if (ImGui::SliderInt("DLSS border repair (render px)", &g_sr_border, 0, 4)) { g_reset = true; save_settings(); log_line("SR border repair %d px", g_sr_border); }
 	if (ImGui::IsItemHovered()) ImGui::SetTooltip("Experimental. 0 = original border handling; DLAA is unchanged.");
+	if(ImGui::SliderFloat("Post-DLSS chromatic aberration",&g_post_ca,0.f,100.f,"%.0f%%")){save_settings();log_line("Post-DLSS CA %.0f%%",g_post_ca);}
+	ImGui::TextDisabled("SR only, after NGX. Set Enhanced chromatic aberration to 0 to avoid double CA.");
 	// 1.0 and above cancels the bias in every upscaling preset.
 	if (ImGui::SliderFloat("Texture mip offset", &g_mip_offset, -1.0f, 1.6f, "%.2f"))
 		save_settings();
@@ -2858,6 +2884,8 @@ void load_settings()
 	reshade::get_config_value(nullptr, "WDDLSS", "MipOffset", g_mip_offset);
 	reshade::get_config_value(nullptr, "WDDLSS", "JitterStrength", g_jitter_strength);
 	reshade::get_config_value(nullptr, "WDDLSS", "SRBorderPixels", g_sr_border);
+	reshade::get_config_value(nullptr, "WDDLSS", "PostDLSSChromaticAberration", g_post_ca);
+	if (!std::isfinite(g_post_ca)||g_post_ca<0||g_post_ca>100)g_post_ca=0;
 	if (g_sr_border < 0 || g_sr_border > 4) g_sr_border = 2;
 	if (g_jitter_mode < 0 || g_jitter_mode >= kJitterModes)
 		g_jitter_mode = 0;
@@ -2883,7 +2911,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 		g_log = _wfopen((g_dir + L"\\wddlss.log").c_str(), L"w");
 
 		load_settings();
-		log_line("WDDLSS 1.2.4.2 - unofficial Disrupt compatibility; experimental SR border repair");
+		log_line("WDDLSS 1.2.4.3 - unofficial Disrupt compatibility; post-NGX SR chromatic aberration");
 
 		reshade::register_overlay("Watch Dogs DLAA", draw_settings);
 		reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);

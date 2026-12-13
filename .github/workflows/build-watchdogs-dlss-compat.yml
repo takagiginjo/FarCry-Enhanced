@@ -50,9 +50,9 @@ jobs:
           New-Item -ItemType Directory -Force stage/bin | Out-Null
           Copy-Item watchdogs-dlss-compat/wddlss.addon64 stage/bin/
           Copy-Item watchdogs-dlss-compat/README.md,watchdogs-dlss-compat/LICENSE stage/
-          Compress-Archive -Path stage/* -DestinationPath WDDLSS-Disrupt-Compat-v1.2.4.2.zip
+          Compress-Archive -Path stage/* -DestinationPath WDDLSS-Disrupt-Compat-v1.2.4.3.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: WDDLSS-Disrupt-Compat-v1.2.4.2
-          path: WDDLSS-Disrupt-Compat-v1.2.4.2.zip
+          name: WDDLSS-Disrupt-Compat-v1.2.4.3
+          path: WDDLSS-Disrupt-Compat-v1.2.4.3.zip
           if-no-files-found: error
