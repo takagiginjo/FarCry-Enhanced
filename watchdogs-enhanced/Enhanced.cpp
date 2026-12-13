@@ -31,6 +31,8 @@ bool windy(uint32_t h){return h==WC_MOTION||h==WC_COMPOSITE||h==WC_BLOOM;}
 uint32_t expected_vs(uint32_t h){switch(h){case MOTION:return MOTION_VS;case COMPOSITE:return COMPOSITE_VS;case BLOOM:return BLOOM_VS;case WC_MOTION:return WC_MOTION_VS;case WC_COMPOSITE:return WC_COMPOSITE_VS;case WC_BLOOM:return WC_BLOOM_VS;default:return 0;}}
 std::recursive_mutex mutex;
 thread_local bool busy=false;
+// Startup-only diagnostic mode, default zero preserves all effects.
+unsigned rtss_mode=0;
 struct Guard{Guard(){busy=true;}~Guard(){busy=false;}};
 struct State{
  std::unordered_map<uint64_t,uint32_t> hashes;
@@ -119,7 +121,7 @@ void replay(ID3D11DeviceContext* ctx,UINT count,UINT first,INT base,bool indexed
  if(indexed)ctx->DrawIndexed(count,first,base);else ctx->Draw(count,first);
 }
 bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,UINT firstinst,bool indexed){
- if(busy||instances!=1||firstinst!=0||count<3||count>6||cl->get_device()->get_api()!=ra::device_api::d3d11)return false;
+ if(busy||rtss_mode>=2||instances!=1||firstinst!=0||count<3||count>6||cl->get_device()->get_api()!=ra::device_api::d3d11)return false;
  std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
  auto& s=it->second;auto b=s.bound.find(cl);if(b==s.bound.end())return false;
  uint32_t raw_hash=b->second,h=family(raw_hash);const bool wc=windy(raw_hash);
@@ -211,7 +213,7 @@ void present(reshade::api::effect_runtime* r){
 void overlay(reshade::api::effect_runtime*){
  if(!imgui_function_table_instance())return;
  std::lock_guard lock(mutex);bool changed=false;
- ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.3 | Disrupt Lab");
+ ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.4 | RTSS diagnostic");
  ImGui::Text("Full blur: %llu | Composites: %llu",ggen,gcomp);
  ImGui::Text("Bloom: %llu | Skips: %llu | %ux%u",gbloom,gskip,gw,gh);
  changed|=ImGui::Checkbox("Vector Motion Blur",&enabled);
@@ -239,19 +241,24 @@ BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
  if(reason==DLL_PROCESS_ATTACH){
   if(!reshade::register_addon(m))return FALSE;
   GetModuleFileNameW(m,ini,MAX_PATH);auto* slash=wcsrchr(ini,L'\\');if(!slash)return FALSE;wcscpy_s(slash+1,MAX_PATH-(slash+1-ini),L"WatchDogs-Enhanced.ini");
+  rtss_mode=std::min(4u,GetPrivateProfileIntW(L"Enhanced",L"RTSSDiagnosticMode",0,ini));
   enabled=GetPrivateProfileIntW(L"Enhanced",L"Enabled",1,ini)!=0;grade=GetPrivateProfileIntW(L"Enhanced",L"UrbanDecay",0,ini)!=0;
   shutter=readf(L"ShutterSpeed",50,0,100);cap=readf(L"MaxTravel",96,8,192);mask=readf(L"MaskRejection",0,0,100);
   gradeStrength=readf(L"GradeStrength",65,0,100);saturation=readf(L"Saturation",73,0,150);contrast=readf(L"Contrast",30,0,100);temp=readf(L"Temperature",-75,-100,100);
   bloomIntensity=readf(L"BloomIntensity",100,0,300);bloomSpread=readf(L"BloomSpread",100,100,250);bloomSoftness=readf(L"BloomSoftness",0,0,100);caStrength=readf(L"ChromaticAberration",0,0,100);
+  char rtss_msg[100];sprintf_s(rtss_msg,"[Disrupt RTSS diagnostic] Mode=%u",rtss_mode);log(rtss_msg);
+  if(rtss_mode>=4)return TRUE;
   reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
   reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipeline);
   reshade::register_event<reshade::addon_event::destroy_device>(destroy_device);
   reshade::register_event<reshade::addon_event::destroy_command_list>(destroy_command_list);
   reshade::register_event<reshade::addon_event::bind_pipeline>(bind_pipeline);
-  reshade::register_event<reshade::addon_event::draw>(draw);
-  reshade::register_event<reshade::addon_event::draw_indexed>(draw_indexed);
+  if(rtss_mode<3){
+   reshade::register_event<reshade::addon_event::draw>(draw);
+   reshade::register_event<reshade::addon_event::draw_indexed>(draw_indexed);
+  }
   reshade::register_event<reshade::addon_event::reshade_present>(present);
-  reshade::register_overlay("Watch Dogs Enhanced",overlay);
- }else if(reason==DLL_PROCESS_DETACH){reshade::unregister_overlay("Watch Dogs Enhanced",overlay);reshade::unregister_addon(m);}
+  if(rtss_mode==0)reshade::register_overlay("Watch Dogs Enhanced",overlay);
+ }else if(reason==DLL_PROCESS_DETACH){if(rtss_mode==0)reshade::unregister_overlay("Watch Dogs Enhanced",overlay);reshade::unregister_addon(m);}
  return TRUE;
 }
