@@ -46,9 +46,9 @@ jobs:
           New-Item -ItemType Directory -Force stage/bin | Out-Null
           Copy-Item watchdogs-enhanced/WatchDogs-Enhanced.addon64,watchdogs-enhanced/WatchDogs-Enhanced.ini stage/bin/
           Copy-Item watchdogs-enhanced/README.md,LICENSE.md stage/
-          Compress-Archive -Path stage/* -DestinationPath WatchDogs-Enhanced-v0.1.0.zip
+          Compress-Archive -Path stage/* -DestinationPath WatchDogs-Enhanced-v0.1.1.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: WatchDogs-Enhanced-v0.1.0
-          path: WatchDogs-Enhanced-v0.1.0.zip
+          name: WatchDogs-Enhanced-v0.1.1
+          path: WatchDogs-Enhanced-v0.1.1.zip
           if-no-files-found: error
