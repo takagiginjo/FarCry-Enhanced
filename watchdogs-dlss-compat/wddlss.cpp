@@ -559,19 +559,16 @@ const char kSharpenSource[] = R"(
 cbuffer Constants : register(b0) { float Sharpness; float PostCA; float2 Padding; };
 Texture2D<float4> Source : register(t0);
 RWTexture2D<float4> Target : register(u0);
+SamplerState LensLinear : register(s0);
 
 // Reconstructed display-size source only. Never write this into NGX history.
 float3 linearSample(float2 p,int2 size){
-    int2 a=int2(floor(p));float2 f=frac(p);
-    int2 hi=size-1;
-    float3 c00=Source.Load(int3(clamp(a,int2(0,0),hi),0)).rgb;
-    float3 c10=Source.Load(int3(clamp(a+int2(1,0),int2(0,0),hi),0)).rgb;
-    float3 c01=Source.Load(int3(clamp(a+int2(0,1),int2(0,0),hi),0)).rgb;
-    float3 c11=Source.Load(int3(clamp(a+int2(1,1),int2(0,0),hi),0)).rgb;
-    return lerp(lerp(c00,c10,f.x),lerp(c01,c11,f.x),f.y);
+    // Equivalent clamped bilinear interpolation using existing linear sampler.
+    float2 uv=(clamp(p,0.0,float2(size)-1.0)+.5)/float2(size);
+    return Source.SampleLevel(LensLinear,uv,0).rgb;
 }
 float3 lensDelta(int2 p,int2 size,float3 center){
-    if(PostCA<=0)return float3(0,0,0);
+    [branch]if(PostCA<=0)return float3(0,0,0);
     float2 uv=(float2(p)+.5)/float2(size),r=uv*2-1;
     float edge=min(min(p.x,size.x-1-p.x),min(p.y,size.y-1-p.y));
     float fade=smoothstep(0,12*max(1.0,size.y/1080.0),edge);
@@ -1162,6 +1159,7 @@ void finish(ID3D11DeviceContext *context, ID3D11UnorderedAccessView *target)
 	clear_pass(context);
 	context->UpdateSubresource(g_sharpen_constants, 0, nullptr, values, 0, 0);
 	context->CSSetShader(g_sharpen_shader, nullptr, 0);
+	context->CSSetSamplers(0, 1, &g_linear);
 	context->CSSetConstantBuffers(0, 1, &g_sharpen_constants);
 	context->CSSetShaderResources(0, 1, &g_output.srv);
 	context->CSSetUnorderedAccessViews(0, 1, &target, nullptr);
@@ -3032,7 +3030,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 		g_log = _wfopen((g_dir + L"\\wddlss.log").c_str(), L"w");
 
 		load_settings();
-		log_line("WDDLSS 1.2.4.4 - unofficial Disrupt compatibility; RTSS scoped state experiment");
+		log_line("WDDLSS 1.2.4.5 - unofficial Disrupt compatibility; optimized post-NGX lens sampling");
 
 		reshade::register_overlay("Watch Dogs DLAA", draw_settings);
 		reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
