@@ -55,7 +55,7 @@ struct State {
     Snapshot ao_copy,post_scene;
     ComPtr<ID3D11VertexShader> post_vs;
     ComPtr<ID3DDeviceContextState> post_state;
-    uint64_t post_count=0;
+    uint64_t post_count=0,post_guard_skips=0;
     ComPtr<ID3D11ComputeShader> ao_cs,gtao_cs;
     ComPtr<ID3D11Buffer> gtao_cb;
     uint64_t gtao_count=0,gtao_skip=0;
@@ -79,6 +79,7 @@ thread_local bool busy=false;
 unsigned rtss_mode=0;
 // Independent pass bypasses for RTSS isolation; no saved visual settings changed.
 unsigned rtss_mask=0;
+bool post_manual_state=true;
 constexpr unsigned RTSS_POST=1,RTSS_BLOOM=2,RTSS_AO=4,RTSS_MV=8,RTSS_SHARP=16,RTSS_SNAPSHOT=32;
 struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} };
 bool enabled=true,no_sharpen=true;
@@ -518,7 +519,7 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
     if(!s.depth.view||!s.motion.view||s.depth.width!=s.width||s.depth.height!=s.height)return false;
     ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());ComPtr<ID3D11Device1> dev1;ComPtr<ID3D11DeviceContext1> ctx1;
     if(FAILED(dev.As(&dev1))||FAILED(ctx->QueryInterface(IID_PPV_ARGS(ctx1.GetAddressOf()))))return false;
-    if(!s.post_state){
+    if(!post_manual_state&&!s.post_state){
         D3D_FEATURE_LEVEL level=dev->GetFeatureLevel(),chosen{};
         if(FAILED(dev1->CreateDeviceContextState(0,&level,1,D3D11_SDK_VERSION,__uuidof(ID3D11Device),&chosen,s.post_state.GetAddressOf())))return false;
     }
@@ -535,6 +536,69 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
         scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
         saturation/100,contrast/100,temperature/100,darkness/100,
         depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,0};
+    if(post_manual_state){
+        // Avoid wholesale context state resets, which may desynchronise other hooks.
+        // Do not touch unrelated CS resources, samplers, vertex buffers or UAVs.
+        auto skip=[&](){if(++s.post_guard_skips==1)log("[DuniaUpscale] Manual state guard rejected draw; no mutation");return false;};
+        ComPtr<ID3D11GeometryShader> gs;ComPtr<ID3D11HullShader> hs;ComPtr<ID3D11DomainShader> ds;
+        ctx->GSGetShader(gs.GetAddressOf(),nullptr,nullptr);
+        ctx->HSGetShader(hs.GetAddressOf(),nullptr,nullptr);
+        ctx->DSGetShader(ds.GetAddressOf(),nullptr,nullptr);
+        if(gs||hs||ds)return skip();
+        ComPtr<ID3D11Predicate> pred;BOOL pred_value=FALSE;
+        ctx->GetPredication(pred.GetAddressOf(),&pred_value);if(pred)return skip();
+        ID3D11Buffer* so_raw[D3D11_SO_BUFFER_SLOT_COUNT]{};
+        ctx->SOGetTargets(D3D11_SO_BUFFER_SLOT_COUNT,so_raw);
+        bool so_active=false;for(auto* p:so_raw)if(p){so_active=true;p->Release();}
+        if(so_active)return skip();
+        ComPtr<ID3D11VertexShader> old_vs;ComPtr<ID3D11PixelShader> old_ps;
+        ID3D11ClassInstance* classes[256]{};UINT nv=256,np=256;
+        ctx->VSGetShader(old_vs.GetAddressOf(),classes,&nv);
+        for(UINT i=0;i<std::min(nv,256u);++i)if(classes[i])classes[i]->Release();
+        for(auto& p:classes)p=nullptr;
+        ctx->PSGetShader(old_ps.GetAddressOf(),classes,&np);
+        for(UINT i=0;i<std::min(np,256u);++i)if(classes[i])classes[i]->Release();
+        if(nv||np||!old_vs||!old_ps)return skip();
+        ComPtr<ID3D11InputLayout> layout;ctx->IAGetInputLayout(layout.GetAddressOf());
+        D3D11_PRIMITIVE_TOPOLOGY topology{};ctx->IAGetPrimitiveTopology(&topology);
+        ComPtr<ID3D11RasterizerState> raster;ctx->RSGetState(raster.GetAddressOf());
+        D3D11_VIEWPORT old_vp[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+        UINT nvp=D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        ctx->RSGetViewports(&nvp,old_vp);if(!nvp)return skip();
+        ComPtr<ID3D11BlendState> blend;FLOAT bf[4]{};UINT sm=0;
+        ctx->OMGetBlendState(blend.GetAddressOf(),bf,&sm);
+        ComPtr<ID3D11DepthStencilState> depth_state;UINT stencil=0;
+        ctx->OMGetDepthStencilState(depth_state.GetAddressOf(),&stencil);
+        ID3D11ShaderResourceView* old_sr[3]{};
+        ctx->PSGetShaderResources(0,3,old_sr);
+        ComPtr<ID3D11Buffer> old_cb;UINT cb_first=0,cb_num=0;
+        ctx1->PSGetConstantBuffers1(0,1,old_cb.GetAddressOf(),&cb_first,&cb_num);
+        // Keep any output UAV bindings and counters intact.
+        ctx->OMSetRenderTargetsAndUnorderedAccessViews(0,nullptr,nullptr,0,D3D11_KEEP_UNORDERED_ACCESS_VIEWS,nullptr,nullptr);
+        ctx->CopyResource(s.post_scene.texture.Get(),target.Get());
+        ctx->UpdateSubresource(s.cb.Get(),0,nullptr,cb,0,0);
+        ID3D11RenderTargetView* out=rt.Get();
+        ctx->OMSetRenderTargetsAndUnorderedAccessViews(1,&out,nullptr,0,D3D11_KEEP_UNORDERED_ACCESS_VIEWS,nullptr,nullptr);
+        ctx->OMSetBlendState(nullptr,nullptr,0xffffffffu);
+        ctx->OMSetDepthStencilState(nullptr,0);
+        ctx->RSSetState(nullptr);ctx->RSSetViewports(1,&vp);
+        ctx->IASetInputLayout(nullptr);ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(s.post_vs.Get(),nullptr,0);ctx->PSSetShader(s.ps.Get(),nullptr,0);
+        ID3D11ShaderResourceView* inputs[]={s.post_scene.view.Get(),use_full?s.full.view.Get():s.motion.view.Get(),s.depth.view.Get()};
+        ID3D11Buffer* buffer=s.cb.Get();
+        ctx->PSSetShaderResources(0,3,inputs);ctx->PSSetConstantBuffers(0,1,&buffer);
+        ctx->Draw(3,0);
+        // Restore exactly the slots touched by this pass, including CB ranges.
+        ctx->OMSetRenderTargetsAndUnorderedAccessViews(1,&out,dsv.Get(),0,D3D11_KEEP_UNORDERED_ACCESS_VIEWS,nullptr,nullptr);
+        ctx->OMSetBlendState(blend.Get(),bf,sm);ctx->OMSetDepthStencilState(depth_state.Get(),stencil);
+        ctx->RSSetState(raster.Get());ctx->RSSetViewports(nvp,old_vp);
+        ctx->IASetInputLayout(layout.Get());ctx->IASetPrimitiveTopology(topology);
+        ctx->VSSetShader(old_vs.Get(),nullptr,0);ctx->PSSetShader(old_ps.Get(),nullptr,0);
+        buffer=old_cb.Get();
+        if(buffer)ctx1->PSSetConstantBuffers1(0,1,&buffer,&cb_first,&cb_num);
+        else ctx->PSSetConstantBuffers(0,1,&buffer);
+        ctx->PSSetShaderResources(0,3,old_sr);for(auto* p:old_sr)if(p)p->Release();
+    }else{
     ComPtr<ID3DDeviceContextState> previous;ctx1->SwapDeviceContextState(s.post_state.Get(),previous.GetAddressOf());
     ctx->ClearState();
     ctx->CopyResource(s.post_scene.texture.Get(),target.Get());
@@ -545,8 +609,9 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
     ID3D11ShaderResourceView* inputs[]={s.post_scene.view.Get(),use_full?s.full.view.Get():s.motion.view.Get(),s.depth.view.Get()};
     ID3D11Buffer* buffer=s.cb.Get();ctx->PSSetShaderResources(0,3,inputs);ctx->PSSetConstantBuffers(0,1,&buffer);
     ctx->Draw(3,0);ctx->ClearState();ctx1->SwapDeviceContextState(previous.Get(),nullptr);
+    }
     s.done=true;++s.draws;
-    if(++s.post_count==1){char msg[200];sprintf_s(msg,"[DuniaUpscale] First early post-resolve blur %ux%u -> %ux%u (native motion=%d next PS=%08X)",s.width,s.height,td.Width,td.Height,use_full,next_hash);log(msg);}
+    if(++s.post_count==1){char msg[240];sprintf_s(msg,"[DuniaUpscale] First early post-resolve blur %ux%u -> %ux%u (native motion=%d next PS=%08X manual state=%d)",s.width,s.height,td.Width,td.Height,use_full,next_hash,post_manual_state);log(msg);}
     return true;
 }
 bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,UINT firstinst,bool indexed) {
@@ -725,7 +790,7 @@ void overlay(ra::effect_runtime*) {
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.4 RTSS pass diagnostic");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.5 RTSS experiment");
     ImGui::TextUnformatted("Native TAA / SDR | experimental reduced-scale pre-HUD route");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -846,6 +911,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         if(auto* end=wcsrchr(ini,L'\\'))wcscpy_s(end+1,MAX_PATH-(end+1-ini),L"FarCry-VectorMB.ini");
         rtss_mode=std::min(4u,GetPrivateProfileIntW(L"VectorMB",L"RTSSDiagnosticMode",0,ini));
         rtss_mask=GetPrivateProfileIntW(L"VectorMB",L"RTSSPassBypass",0,ini)&63u;
+        post_manual_state=GetPrivateProfileIntW(L"VectorMB",L"PostDLSSManualState",1,ini)!=0;
         gui_enabled=rtss_mode==0&&GetPrivateProfileIntW(L"VectorMB",L"EnableGUI",1,ini)!=0;
         dedicated_gui=GetPrivateProfileIntW(L"VectorMB",L"DedicatedGUI",1,ini)!=0;
         upscale_route=GetPrivateProfileIntW(L"VectorMB",L"EarlyDLSSBlur",1,ini)!=0;
