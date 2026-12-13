@@ -183,6 +183,7 @@ D3D11_RECT g_ui_scissor = {};
 bool g_failed = false;
 
 bool g_enabled = true;
+bool g_manual_state = true; // startup setting, explicit D3D11 pass state restoration
 bool g_hotkeys_enabled = true;
 unsigned g_model = 0, g_created_model = ~0u;
 constexpr unsigned kModels[] = { 0, 10, 11, 12, 13, 5 };
@@ -271,6 +272,135 @@ template <typename T> void release(T *&object)
 		object->Release();
 	object = nullptr;
 }
+
+
+// Scoped compatibility path: no whole-context reset on normal Disrupt draws.
+// NGX D3D11 preserves immediate context state. Our own compute passes touch
+// CS shader, b0..2, t0..4, s0, u0..1; depth composition also uses VS/PS/IA/OM.
+// Capture all SRV slots to recover any implicit hazard unbindings. Restore
+// changed SRV ranges only. Preserve unrelated UAV counters and state.
+thread_local bool g_scoped_manual = false;
+void clear_pass(ID3D11DeviceContext *c)
+{
+    if(!g_scoped_manual){c->ClearState();return;}
+    ID3D11UnorderedAccessView *u[2]={}; UINT keep[2]={UINT(-1),UINT(-1)};
+    ID3D11ShaderResourceView *r[5]={};
+    ID3D11Buffer *b[3]={}; ID3D11SamplerState *sam=nullptr;
+    c->CSSetUnorderedAccessViews(0,2,u,keep);
+    c->CSSetShaderResources(0,5,r);c->CSSetConstantBuffers(0,3,b);
+    c->CSSetSamplers(0,1,&sam);c->CSSetShader(nullptr,nullptr,0);
+}
+struct ScopedPassState
+{
+    ID3D11DeviceContext1 *c;
+    bool manual=false, prior_manual=false, restored=false, graphics=false;
+    ID3DDeviceContextState *legacy=nullptr;
+    ID3D11RenderTargetView *rt[8]={}; ID3D11DepthStencilView *dsv=nullptr;
+    ID3D11ComputeShader *cs=nullptr;
+    ID3D11ClassInstance *cc[256]={}; UINT nc=256;
+    ID3D11Buffer *cb[3]={}; UINT first[3]={}, count[3]={};
+    ID3D11SamplerState *sam=nullptr;
+    ID3D11UnorderedAccessView *u[2]={};
+    static constexpr UINT slots=D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+    ID3D11ShaderResourceView *sr[6][slots]={};
+    ID3D11VertexShader *vs=nullptr; ID3D11PixelShader *ps=nullptr;
+    ID3D11ClassInstance *vc[256]={}, *pc[256]={}; UINT nv=256,np=256;
+    ID3D11InputLayout *layout=nullptr; D3D11_PRIMITIVE_TOPOLOGY topology{};
+    ID3D11RasterizerState *rs=nullptr; D3D11_VIEWPORT vp[16]={}; UINT nvp=16;
+    ID3D11BlendState *blend=nullptr; FLOAT bf[4]={}; UINT mask=0;
+    ID3D11DepthStencilState *depth=nullptr; UINT stencil=0;
+    ID3D11Predicate *predicate=nullptr; BOOL pred_value=FALSE;
+
+    void get_sr(int stage,ID3D11ShaderResourceView **out) {
+        switch(stage){case 0:c->VSGetShaderResources(0,slots,out);break;
+        case 1:c->HSGetShaderResources(0,slots,out);break;
+        case 2:c->DSGetShaderResources(0,slots,out);break;
+        case 3:c->GSGetShaderResources(0,slots,out);break;
+        case 4:c->PSGetShaderResources(0,slots,out);break;
+        case 5:c->CSGetShaderResources(0,slots,out);break;}
+    }
+    void set_sr(int stage,UINT start,UINT n,ID3D11ShaderResourceView **in) {
+        switch(stage){case 0:c->VSSetShaderResources(start,n,in);break;
+        case 1:c->HSSetShaderResources(start,n,in);break;
+        case 2:c->DSSetShaderResources(start,n,in);break;
+        case 3:c->GSSetShaderResources(start,n,in);break;
+        case 4:c->PSSetShaderResources(start,n,in);break;
+        case 5:c->CSSetShaderResources(start,n,in);break;}
+    }
+    bool supported(bool draw) {
+        // Unusual graphics states use the original path rather than corrupting
+        // stream-output offsets, tessellation or output UAV state.
+        ID3D11UnorderedAccessView *om[64]={};
+        ID3D11Device *dev=nullptr;c->GetDevice(&dev);
+        UINT nu=dev&&dev->GetFeatureLevel()>=D3D_FEATURE_LEVEL_11_1?64:8;release(dev);
+        c->OMGetRenderTargetsAndUnorderedAccessViews(0,nullptr,nullptr,0,nu,om);
+        bool ok=true;for(UINT i=0;i<nu;++i){if(om[i])ok=false;release(om[i]);}
+        if(draw){
+            ID3D11GeometryShader *gs=nullptr;ID3D11HullShader *hs=nullptr;ID3D11DomainShader *ds=nullptr;
+            c->GSGetShader(&gs,nullptr,nullptr);c->HSGetShader(&hs,nullptr,nullptr);c->DSGetShader(&ds,nullptr,nullptr);
+            ok=ok&&!gs&&!hs&&!ds;release(gs);release(hs);release(ds);
+            ID3D11Buffer *so[4]={};c->SOGetTargets(4,so);
+            for(auto *&p:so){if(p)ok=false;release(p);}
+        }
+        return ok;
+    }
+    explicit ScopedPassState(ID3D11DeviceContext1 *ctx,bool draw=false):c(ctx),graphics(draw) {
+        prior_manual=g_scoped_manual;
+        manual=g_manual_state&&supported(draw);
+        g_scoped_manual=manual;
+        if(!manual){
+            if(g_manual_state){static bool warned=false;if(!warned){warned=true;log_line("RTSS manual state guard: unusual pipeline, legacy fallback");}}
+            c->SwapDeviceContextState(g_clean_state,&legacy);c->ClearState();return;
+        }
+        c->OMGetRenderTargets(8,rt,&dsv);
+        c->CSGetShader(&cs,cc,&nc);c->CSGetConstantBuffers1(0,3,cb,first,count);
+        c->CSGetSamplers(0,1,&sam);c->CSGetUnorderedAccessViews(0,2,u);
+        for(int i=0;i<6;++i)get_sr(i,sr[i]);
+        c->GetPredication(&predicate,&pred_value);if(predicate)c->SetPredication(nullptr,FALSE);
+        if(graphics){
+            c->VSGetShader(&vs,vc,&nv);c->PSGetShader(&ps,pc,&np);
+            c->IAGetInputLayout(&layout);c->IAGetPrimitiveTopology(&topology);
+            c->RSGetState(&rs);c->RSGetViewports(&nvp,vp);
+            c->OMGetBlendState(&blend,bf,&mask);c->OMGetDepthStencilState(&depth,&stencil);
+        }
+        c->OMSetRenderTargets(0,nullptr,nullptr);
+        clear_pass(c);
+    }
+    void restore() {
+        if(restored)return;restored=true;
+        if(!manual){c->ClearState();c->SwapDeviceContextState(legacy,nullptr);release(legacy);g_scoped_manual=prior_manual;return;}
+        clear_pass(c);
+        c->OMSetRenderTargets(0,nullptr,nullptr);
+        if(graphics){
+            c->VSSetShader(vs,vc,nv);c->PSSetShader(ps,pc,np);
+            c->IASetInputLayout(layout);c->IASetPrimitiveTopology(topology);
+            c->RSSetState(rs);c->RSSetViewports(nvp,vp);
+            c->OMSetBlendState(blend,bf,mask);c->OMSetDepthStencilState(depth,stencil);
+            release(vs);release(ps);release(layout);release(rs);release(blend);release(depth);
+            for(UINT i=0;i<nv;++i)release(vc[i]);for(UINT i=0;i<np;++i)release(pc[i]);
+        }
+        UINT nr=8;while(nr&&!rt[nr-1])--nr;
+        c->OMSetRenderTargets(nr,rt,dsv);
+        UINT keep[2]={UINT(-1),UINT(-1)};c->CSSetUnorderedAccessViews(0,2,u,keep);
+        c->CSSetShader(cs,cc,nc);
+        // Restore each CB range independently (null buffers use D3D11 setter).
+        for(UINT i=0;i<3;++i){if(cb[i])c->CSSetConstantBuffers1(i,1,&cb[i],&first[i],&count[i]);else c->CSSetConstantBuffers(i,1,&cb[i]);}
+        c->CSSetSamplers(0,1,&sam);
+        for(int stage=0;stage<6;++stage){
+            ID3D11ShaderResourceView *now[slots]={};get_sr(stage,now);
+            UINT i=0;while(i<slots){if(now[i]==sr[stage][i]){++i;continue;}
+                UINT start=i;do{++i;}while(i<slots&&now[i]!=sr[stage][i]);
+                set_sr(stage,start,i-start,&sr[stage][start]);}
+            for(UINT j=0;j<slots;++j){release(now[j]);release(sr[stage][j]);}
+        }
+        if(predicate)c->SetPredication(predicate,pred_value);
+        release(predicate);for(auto *&p:rt)release(p);release(dsv);
+        release(cs);for(UINT i=0;i<nc;++i)release(cc[i]);for(auto *&p:cb)release(p);
+        release(sam);for(auto *&p:u)release(p);
+        g_scoped_manual=prior_manual;
+    }
+    ~ScopedPassState(){restore();}
+};
 
 void release(Texture &texture)
 {
@@ -1029,14 +1159,14 @@ bool evaluate(ID3D11DeviceContext *context, ID3D11Resource *color)
 void finish(ID3D11DeviceContext *context, ID3D11UnorderedAccessView *target)
 {
 	const float values[4] = { g_sharpness, g_upscaling && g_created_late_resolve ? g_post_ca/100.f : 0.f, 0, 0 };
-	context->ClearState();
+	clear_pass(context);
 	context->UpdateSubresource(g_sharpen_constants, 0, nullptr, values, 0, 0);
 	context->CSSetShader(g_sharpen_shader, nullptr, 0);
 	context->CSSetConstantBuffers(0, 1, &g_sharpen_constants);
 	context->CSSetShaderResources(0, 1, &g_output.srv);
 	context->CSSetUnorderedAccessViews(0, 1, &target, nullptr);
 	context->Dispatch((g_out_width + 7) / 8, (g_out_height + 7) / 8, 1);
-	context->ClearState();
+	clear_pass(context);
 }
 
 // At the game's temporal resolve: motion vectors and depth are built here. Returns
@@ -1071,9 +1201,7 @@ bool at_resolve(ID3D11DeviceContext1 *context)
 
 		if (g_enabled && !g_failed)
 		{
-			ID3DDeviceContextState *previous = nullptr;
-			context->SwapDeviceContextState(g_clean_state, &previous);
-			context->ClearState();
+			ScopedPassState pass_state(context);
 
 			g_failed = !prepare(context, desc, g_upscaling ? g_screen_width : desc.Width,
 				g_upscaling ? g_screen_height : desc.Height);
@@ -1081,14 +1209,14 @@ bool at_resolve(ID3D11DeviceContext1 *context)
 			if (!g_failed)
 			{
 				ID3D11UnorderedAccessView *uavs[2] = { g_motion.uav, g_depth.uav };
-				context->ClearState();
+				clear_pass(context);
 				context->CSSetShader(g_inputs_shader, nullptr, 0);
 				bind_sr_border(context);
 				context->CSSetConstantBuffers(0, 2, constants);
 				context->CSSetShaderResources(0, 3, srvs);
 				context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 				context->Dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
-				context->ClearState();
+				clear_pass(context);
 				g_inputs_frame = g_frame;
 
 				context->CSSetShader(g_clean_shader, nullptr, 0);
@@ -1096,7 +1224,7 @@ bool at_resolve(ID3D11DeviceContext1 *context)
 				context->CSSetShaderResources(0, 1, &srvs[1]);
 				context->CSSetUnorderedAccessViews(0, 1, &g_clean.uav, nullptr);
 				context->Dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
-				context->ClearState();
+				clear_pass(context);
 				context->CopyResource(color, g_clean.resource);
 
 				if (late_resolve())
@@ -1113,9 +1241,8 @@ bool at_resolve(ID3D11DeviceContext1 *context)
 				}
 			}
 
-			context->ClearState();
-			context->SwapDeviceContextState(previous, nullptr);
-			release(previous);
+			clear_pass(context);
+			pass_state.restore();
 		}
 	}
 
@@ -1193,9 +1320,7 @@ void compose(ID3D11DeviceContext *context, ID3D11Resource *source)
 	if (g_hdr_frames && g_created_external_exposure)
 		context->PSGetConstantBuffers(13, 1, &hdr_settings);
 
-	ID3DDeviceContextState *previous = nullptr;
-	context1->SwapDeviceContextState(g_clean_state, &previous);
-	context1->ClearState();
+	ScopedPassState pass_state(context1,true);
 
 	D3D11_SHADER_RESOURCE_VIEW_DESC view = {};
 	view.Format = g_hdr_frames ? DXGI_FORMAT_R16G16B16A16_FLOAT :
@@ -1220,7 +1345,7 @@ void compose(ID3D11DeviceContext *context, ID3D11Resource *source)
 					context1->CSSetConstantBuffers(0, 1, &hdr_settings);
 					context1->CSSetUnorderedAccessViews(0, 1, &g_neutral_exposure.uav, nullptr);
 					context1->Dispatch(1, 1, 1);
-					context1->ClearState();
+					clear_pass(context1);
 				}
 			}
 		}
@@ -1229,7 +1354,7 @@ void compose(ID3D11DeviceContext *context, ID3D11Resource *source)
 		context1->CSSetShaderResources(0, 1, &srv);
 		context1->CSSetUnorderedAccessViews(0, 1, &g_low_color.uav, nullptr);
 		context1->Dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
-		context1->ClearState();
+		clear_pass(context1);
 
 		const bool dlss = g_inputs_frame == g_frame;
 		if (!dlss)
@@ -1240,7 +1365,7 @@ void compose(ID3D11DeviceContext *context, ID3D11Resource *source)
 			context1->CSSetShaderResources(0, 1, &g_low_color.srv);
 			context1->CSSetUnorderedAccessViews(0, 1, g_hdr_frames ? &g_final.uav : &g_high_color.uav, nullptr);
 			context1->Dispatch((g_out_width + 7) / 8, (g_out_height + 7) / 8, 1);
-			context1->ClearState();
+			clear_pass(context1);
 		}
 		if (!dlss || evaluate(context1, g_low_color.resource))
 		{
@@ -1252,14 +1377,19 @@ void compose(ID3D11DeviceContext *context, ID3D11Resource *source)
 				context1->CSSetShaderResources(0, 1, &g_final.srv);
 				context1->CSSetUnorderedAccessViews(0, 1, &g_high_color.uav, nullptr);
 				context1->Dispatch((g_out_width + 7) / 8, (g_out_height + 7) / 8, 1);
-				context1->ClearState();
+				clear_pass(context1);
 			}
 			context1->CopyResource(g_ui, g_high_color.resource);
 			context1->ClearDepthStencilView(g_ui_dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
 			if (dlss && (g_out_width != g_width || g_out_height != g_height))
 			{
 				const D3D11_VIEWPORT full = { 0, 0, static_cast<float>(g_out_width), static_cast<float>(g_out_height), 0, 1 };
-				context1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				if(g_scoped_manual){
+                    context1->IASetInputLayout(nullptr);
+                    context1->RSSetState(nullptr);
+                    context1->OMSetBlendState(nullptr,nullptr,0xffffffffu);
+                }
+                context1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 				context1->VSSetShader(g_ui_depth_vs, nullptr, 0);
 				context1->PSSetShader(g_ui_depth_ps, nullptr, 0);
 				context1->PSSetShaderResources(0, 1, &g_depth.srv);
@@ -1267,7 +1397,7 @@ void compose(ID3D11DeviceContext *context, ID3D11Resource *source)
 				context1->OMSetDepthStencilState(g_ui_depth_state, 0);
 				context1->OMSetRenderTargets(0, nullptr, g_ui_dsv);
 				context1->Draw(3, 0);
-				context1->ClearState();
+				clear_pass(context1);
 			}
 			g_ui_source = source;
 			g_composed = true;
@@ -1278,9 +1408,8 @@ void compose(ID3D11DeviceContext *context, ID3D11Resource *source)
 	release(srv);
 	release(hdr_settings);
 
-	context1->ClearState();
-	context1->SwapDeviceContextState(previous, nullptr);
-	release(previous);
+	clear_pass(context1);
+	pass_state.restore();
 	context1->Release();
 }
 
@@ -1349,9 +1478,7 @@ void fix_ui_mask(ID3D11DeviceContext *context)
 	context->PSGetConstantBuffers(0, 2, constants);
 	if (constants[0] != nullptr && constants[1] != nullptr && constants[1] != g_mask_constants)
 	{
-		ID3DDeviceContextState *previous = nullptr;
-		context1->SwapDeviceContextState(g_clean_state, &previous);
-		context1->ClearState();
+		ScopedPassState pass_state(context1);
 		const float scale[4] = { static_cast<float>(g_out_width) / g_width, static_cast<float>(g_out_height) / g_height };
 		context1->UpdateSubresource(g_mask_scale, 0, nullptr, scale, 0, 0);
 		ID3D11Buffer *inputs[3] = { constants[0], constants[1], g_mask_scale };
@@ -1359,10 +1486,9 @@ void fix_ui_mask(ID3D11DeviceContext *context)
 		context1->CSSetConstantBuffers(0, 3, inputs);
 		context1->CSSetUnorderedAccessViews(0, 1, &g_mask_uav, nullptr);
 		context1->Dispatch(1, 1, 1);
-		context1->ClearState();
+		clear_pass(context1);
 		context1->CopyResource(g_mask_constants, g_mask_scratch);
-		context1->SwapDeviceContextState(previous, nullptr);
-		release(previous);
+		pass_state.restore();
 
 		context->PSSetConstantBuffers(1, 1, &g_mask_constants);
 		release(g_restore_constants);
@@ -1573,9 +1699,7 @@ bool build_depth(ID3D11DeviceContext *context, ID3D11ShaderResourceView *source)
 	ID3D11DeviceContext1 *context1 = nullptr;
 	if (FAILED(context->QueryInterface(&context1)))
 		return false;
-	ID3DDeviceContextState *previous = nullptr;
-	context1->SwapDeviceContextState(g_clean_state, &previous);
-	context1->ClearState();
+	ScopedPassState pass_state(context1);
 	const float values[4] = { g_jitter_x, g_jitter_y, 0, 0 };
 	context1->UpdateSubresource(g_sharpen_constants, 0, nullptr, values, 0, 0);
 	context1->CSSetShader(g_depth_shader, nullptr, 0);
@@ -1583,9 +1707,8 @@ bool build_depth(ID3D11DeviceContext *context, ID3D11ShaderResourceView *source)
 	context1->CSSetShaderResources(0, 1, &source);
 	context1->CSSetUnorderedAccessViews(0, 1, &g_depth_copy.uav, nullptr);
 	context1->Dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
-	context1->ClearState();
-	context1->SwapDeviceContextState(previous, nullptr);
-	release(previous);
+	clear_pass(context1);
+	pass_state.restore();
 	context1->Release();
 	g_depth_dirty = false;
 	return true;
@@ -1801,9 +1924,7 @@ void stabilize_blur_input(ID3D11DeviceContext *context, BlurHistory &history, bo
 	history.frame = g_frame;
 	history.index ^= 1;
 
-	ID3DDeviceContextState *previous = nullptr;
-	context1->SwapDeviceContextState(g_clean_state, &previous);
-	context1->ClearState();
+	ScopedPassState pass_state(context1);
 	// Late DLAA/SR are still jittered; base-game early DLAA is already resolved.
 	const float jitter_x = late_resolve() ? g_jitter_x : 0.0f;
 	const float jitter_y = late_resolve() ? g_jitter_y : 0.0f;
@@ -1820,9 +1941,8 @@ void stabilize_blur_input(ID3D11DeviceContext *context, BlurHistory &history, bo
 	context1->CSSetShaderResources(0, 5, inputs);
 	context1->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
 	context1->Dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
-	context1->ClearState();
-	context1->SwapDeviceContextState(previous, nullptr);
-	release(previous);
+	clear_pass(context1);
+	pass_state.restore();
 	context1->Release();
 
 	g_dof_replacement = history.colour[history.index].srv;
@@ -2868,6 +2988,7 @@ void on_destroy_device(device *device)
 void load_settings()
 {
 	reshade::get_config_value(nullptr, "WDDLSS", "Enabled", g_enabled);
+	reshade::get_config_value(nullptr, "WDDLSS", "ManualStateRestore", g_manual_state);
 	reshade::get_config_value(nullptr, "WDDLSS", "HotkeysEnabled", g_hotkeys_enabled);
 	reshade::get_config_value(nullptr, "WDDLSS", "Model", g_model);
 	bool supported_model = false;
@@ -2911,7 +3032,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 		g_log = _wfopen((g_dir + L"\\wddlss.log").c_str(), L"w");
 
 		load_settings();
-		log_line("WDDLSS 1.2.4.3 - unofficial Disrupt compatibility; post-NGX SR chromatic aberration");
+		log_line("WDDLSS 1.2.4.4 - unofficial Disrupt compatibility; RTSS scoped state experiment");
 
 		reshade::register_overlay("Watch Dogs DLAA", draw_settings);
 		reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
