@@ -95,31 +95,6 @@ float4 Blur(float4 pos){
         float2 q=v/max(Params.y/1080,.001);
         return float4(float3(.5+.5*clamp(q/16,-1,1),saturate(length(q)/32))*smoothstep(.2,1,length(q)),center.a);
     }
-    // Explicit raw-vector path: no depth validity gate, motion/depth/color/edge
-    // rejection, coverage fade or silhouette weighting. Finite native vectors
-    // still determine the shutter interval. Never synthesize weapon motion.
-    if(Native.y>.5&&(Params.w<1.5||Params.w>3.5)){
-        float2 travel=v*min(1,(Extra.z*Params.y/1080)/max(speed,.001))*saturate(Params.z);
-        if(Params.w>3.5)return float4(0,1,0,center.a);
-        float distance=length(travel);
-        if(distance<.35)return center;
-        float3 sum=0;float total=0;
-        [loop]for(int i=0;i<32;++i){
-            float t=(i+.5)/32.0-.5;
-            float2 q=uv+travel*t/Params.xy;
-            if(any(q<=0)||any(q>=1))continue;
-            float2 f=q*Params.xy-.5;
-            int2 b=int2(floor(f));float2 a=frac(f);
-            int2 limit=int2(ss)-1;
-            float3 c00=Scene.Load(int3(clamp(b,int2(0,0),limit),0)).rgb;
-            float3 c10=Scene.Load(int3(clamp(b+int2(1,0),int2(0,0),limit),0)).rgb;
-            float3 c01=Scene.Load(int3(clamp(b+int2(0,1),int2(0,0),limit),0)).rgb;
-            float3 c11=Scene.Load(int3(clamp(b+int2(1,1),int2(0,0),limit),0)).rgb;
-            sum+=lerp(lerp(c00,c10,a.x),lerp(c01,c11,a.x),a.y);
-            total+=1;
-        }
-        return float4(lerp(center.rgb,sum/max(total,1),smoothstep(.35,1.5,distance)),center.a);
-    }
     float z=depthAt(uv,ds);
     if(!validDepth(z))return center;
     if(Params.w>2.5&&Params.w<3.5){float d=Native.x>.5?saturate(log2(1+z)/16):z;return float4(d.xxx,center.a);}
