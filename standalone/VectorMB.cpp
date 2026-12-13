@@ -77,7 +77,7 @@ bool native_motion=false;
 float bloom_intensity=100,bloom_radius=100;
 float ao_intensity=100;
 uint64_t gui_ao_count=0;
-bool dedicated_gui=true,upscale_route=false;
+bool dedicated_gui=true,upscale_route=true;
 uint64_t gui_post_count=0;
 uint64_t gui_full_count=0,gui_bloom_count=0;bool gui_full_ready=false;
 int diagnostic=0; // session only: 0 off, 1 motion, 2 depth, 3 rejection, 4 passthrough marker
@@ -139,7 +139,7 @@ void save() {
     WritePrivateProfileStringW(L"VectorMB",L"NativeMotion",native_motion?L"1":L"0",ini);
     saveFloat(L"BloomIntensity",bloom_intensity);saveFloat(L"BloomRadius",bloom_radius);
     saveFloat(L"ForegroundProtection",0);
-    WritePrivateProfileStringW(L"VectorMB",L"DLSSBlurDiagnostic",upscale_route?L"1":L"0",ini);
+    WritePrivateProfileStringW(L"VectorMB",L"EarlyDLSSBlur",upscale_route?L"1":L"0",ini);
     saveFloat(L"AOIntensity",ao_intensity);
     saveFloat(L"DepthRejection",depth_reject);saveFloat(L"VelocityRejection",velocity_reject);
     saveFloat(L"ColorRejection",color_reject);saveFloat(L"EdgeProtection",edge_protect);
@@ -436,13 +436,13 @@ bool native_bloom(State& s,ID3D11DeviceContext* ctx,uint32_t h,UINT count,UINT i
 // process the already-resolved scene immediately before the verified UI
 // composite (765C1510, captured after SHARP). No replay of the UI draw.
 // Context-state swap isolates our fullscreen triangle and restores game state.
-bool post_upscale(State& s,ID3D11DeviceContext* ctx,UINT count,bool indexed){
-    if(!upscale_route||!s.ready||s.done||!indexed||count!=6||
+bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
+    if(!upscale_route||!s.ready||s.done||!s.upscale_target||!next_hash||next_hash==SHARP||next_hash==TAA||next_hash==ADS||
        (!enabled&&!diagnostic&&!rockport))return false;
     ComPtr<ID3D11RenderTargetView> rt;ComPtr<ID3D11DepthStencilView> dsv;
     ID3D11RenderTargetView* raw[8]{};ctx->OMGetRenderTargets(8,raw,dsv.GetAddressOf());
     ComPtr<ID3D11RenderTargetView> views[8];for(int i=0;i<8;++i)views[i].Attach(raw[i]);
-    if(!views[0]||dsv)return false;for(int i=1;i<8;++i)if(views[i])return false;
+    if(!views[0])return false;for(int i=1;i<8;++i)if(views[i])return false;
     rt=views[0];D3D11_RENDER_TARGET_VIEW_DESC rv{};rt->GetDesc(&rv);
     if(rv.Format!=DXGI_FORMAT_R8G8B8A8_UNORM||rv.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D||rv.Texture2D.MipSlice)return false;
     ComPtr<ID3D11Resource> target;rt->GetResource(target.GetAddressOf());D3D11_TEXTURE2D_DESC td{};
@@ -450,15 +450,9 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,UINT count,bool indexed){
        !s.width||!s.height||td.Width<=s.width||td.Height<=s.height||td.Width>8192||td.Height>8192||
        td.Width>4*s.width||td.Height>4*s.height||
        abs(float(td.Width)/td.Height-float(s.width)/s.height)>.015f)return false;
-    ComPtr<ID3D11ShaderResourceView> ui;ctx->PSGetShaderResources(0,1,ui.GetAddressOf());
-    if(!typed(ui.Get(),DXGI_FORMAT_B8G8R8A8_UNORM))return false;
-    ComPtr<ID3D11Resource> ur;ui->GetResource(ur.GetAddressOf());D3D11_TEXTURE2D_DESC ud{};
-    if(ur.Get()==target.Get()||!texture(ur.Get(),ud)||ud.Width!=td.Width||ud.Height!=td.Height)return false;
-    D3D11_VIEWPORT vp{};UINT vn=1;ctx->RSGetViewports(&vn,&vp);
-    if(vn!=1||vp.TopLeftX!=0||vp.TopLeftY!=0||vp.Width!=float(td.Width)||vp.Height!=float(td.Height))return false;
-    // Validate a blended UI composite, not an unrelated full-screen texture copy.
-    ComPtr<ID3D11BlendState> blend;FLOAT factor[4]{};UINT mask=0;ctx->OMGetBlendState(blend.GetAddressOf(),factor,&mask);
-    if(!blend)return false;D3D11_BLEND_DESC blend_desc{};blend->GetDesc(&blend_desc);if(!blend_desc.RenderTarget[0].BlendEnable)return false;
+    // First subsequent native draw to the exact full-output target. Its own
+    // viewport, depth and blend state are unrelated to our private fullscreen pass.
+    D3D11_VIEWPORT vp{0,0,float(td.Width),float(td.Height),0,1};
     const bool use_full=native_motion&&s.full_ready&&s.full.width==s.width&&s.full.height==s.height;
     if(!s.depth.view||!s.motion.view||s.depth.width!=s.width||s.depth.height!=s.height)return false;
     ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());ComPtr<ID3D11Device1> dev1;ComPtr<ID3D11DeviceContext1> ctx1;
@@ -491,17 +485,19 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,UINT count,bool indexed){
     ID3D11Buffer* buffer=s.cb.Get();ctx->PSSetShaderResources(0,3,inputs);ctx->PSSetConstantBuffers(0,1,&buffer);
     ctx->Draw(3,0);ctx->ClearState();ctx1->SwapDeviceContextState(previous.Get(),nullptr);
     s.done=true;++s.draws;
-    if(++s.post_count==1){char msg[200];sprintf_s(msg,"[DuniaUpscale] First pre-HUD blur %ux%u -> %ux%u (native motion=%d)",s.width,s.height,td.Width,td.Height,use_full);log(msg);}
+    if(++s.post_count==1){char msg[200];sprintf_s(msg,"[DuniaUpscale] First early post-resolve blur %ux%u -> %ux%u (native motion=%d next PS=%08X)",s.width,s.height,td.Width,td.Height,use_full,next_hash);log(msg);}
     return true;
 }
 bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,UINT firstinst,bool indexed) {
-    if(busy||instances!=1)return false;
+    if(busy)return false;
     std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
     auto& s=it->second;if(s.done&&!s.trace)return false;
+    const bool early_candidate=upscale_route&&s.ready&&!s.done&&s.upscale_target;
+    if(instances!=1&&!early_candidate)return false;
     auto bound=s.bound.find(cl);if(bound==s.bound.end())return false;
     const uint32_t candidate=bound->second.ps;
     const bool bloom_candidate=(candidate==BLOOM&&bloom_intensity!=100.f)||((candidate==BLOOM_H||candidate==BLOOM_V)&&bloom_radius!=100.f);
-    if(candidate!=TAA&&candidate!=ADS&&candidate!=SHARP&&!(candidate==UI_COMPOSITE&&upscale_route&&s.ready&&!s.done)&&!bloom_candidate&&(!s.trace||!candidate||count<3||count>6))return false;
+    if(candidate!=TAA&&candidate!=ADS&&candidate!=SHARP&&!early_candidate&&!bloom_candidate&&(!s.trace||!candidate||count<3||count>6))return false;
     // Do not query native D3D state on ordinary UI or unrelated draw calls.
     auto* ctx=context(cl);if(!ctx)return false;
     ComPtr<ID3D11PixelShader> original;ctx->PSGetShader(original.GetAddressOf(),nullptr,nullptr);
@@ -509,7 +505,10 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     Guard guard;
     trace_draw(s,ctx,h,count,indexed);
     if(!s.done&&(h==BLOOM||h==BLOOM_H||h==BLOOM_V))return native_bloom(s,ctx,h,count,instances,first,base,firstinst,indexed);
-    if(h==UI_COMPOSITE){post_upscale(s,ctx,count,indexed);return false;} // original HUD must still draw
+    // Never replace a subsequent game draw. Insert once, before the first
+    // recognized native draw to the recorded upscale target, including geometry.
+    if(early_candidate&&h!=SHARP&&h!=TAA&&h!=ADS)post_upscale(s,ctx,h);
+    if(h==UI_COMPOSITE||instances!=1)return false;
     if(s.done||(h!=TAA&&h!=ADS&&h!=SHARP))return false;
     ComPtr<ID3D11ShaderResourceView> t0,t2;ctx->PSGetShaderResources(0,1,t0.GetAddressOf());
     ctx->PSGetShaderResources(2,1,t2.GetAddressOf());
@@ -664,7 +663,7 @@ void overlay(ra::effect_runtime*) {
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.4.1");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.4.2");
     ImGui::TextUnformatted("Native TAA / SDR | experimental reduced-scale pre-HUD route");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -675,8 +674,8 @@ void overlay(ra::effect_runtime*) {
         ImGui::TextUnformatted("32 continuous subpixel shutter samples");
         ImGui::TextUnformatted("Experimental silhouette guard removed.");
         changed|=ImGui::Checkbox("Experimental full-resolution native motion",&nm);
-        changed|=ImGui::Checkbox("DLSS blur diagnostic (may blur HUD)",&up);
-        ImGui::TextUnformatted("Off isolates Luma upscale from our post-resolve effects.");
+        changed|=ImGui::Checkbox("Early DLSS motion blur (experimental)",&up);
+        ImGui::TextUnformatted("Before first recognized draw to resolved target. Off = Luma only.");
         char upscale[128];sprintf_s(upscale,"Reduced-scale post-resolve draws: %llu",static_cast<unsigned long long>(post_passes));ImGui::TextUnformatted(upscale);
         ImGui::TextUnformatted(nm?(full_live?"Full-resolution motion + linear depth active":"Waiting for inputs / legacy motion fallback"):"Legacy half-resolution motion");
     }
@@ -766,7 +765,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         if(auto* end=wcsrchr(ini,L'\\'))wcscpy_s(end+1,MAX_PATH-(end+1-ini),L"FarCry-VectorMB.ini");
         gui_enabled=GetPrivateProfileIntW(L"VectorMB",L"EnableGUI",1,ini)!=0;
         dedicated_gui=GetPrivateProfileIntW(L"VectorMB",L"DedicatedGUI",1,ini)!=0;
-        upscale_route=GetPrivateProfileIntW(L"VectorMB",L"DLSSBlurDiagnostic",0,ini)!=0;
+        upscale_route=GetPrivateProfileIntW(L"VectorMB",L"EarlyDLSSBlur",1,ini)!=0;
         enabled=GetPrivateProfileIntW(L"VectorMB",L"Enabled",1,ini)!=0;
         no_sharpen=GetPrivateProfileIntW(L"VectorMB",L"DisableSharpening",1,ini)!=0;
         shutter=readFloat(L"ShutterSpeed",50,0,100);scale_x=readFloat(L"VelocityScaleX",1,-4,4);
