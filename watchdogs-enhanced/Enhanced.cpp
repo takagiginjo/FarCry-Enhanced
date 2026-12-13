@@ -1,4 +1,4 @@
-// Standalone Watch Dogs Enhanced v0.1.0, DX11 / ReShade API 20.
+// Standalone Watch Dogs Enhanced v0.1.2, DX11 / ReShade API 20.
 // Native pass identification from user DisruptShaderDumps. No NGX or game file changes.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -16,18 +16,27 @@
 #include "MotionBytecode.h"
 #include "CompositeBytecode.h"
 #include "BloomBytecode.h"
+#include "WindyMotionBytecode.h"
+#include "WindyCompositeBytecode.h"
+#include "WindyBloomBytecode.h"
 using Microsoft::WRL::ComPtr;
 namespace ra=reshade::api;
 namespace {
 constexpr uint32_t MOTION=0x8032AD49,COMPOSITE=0xE29C3783,BLOOM=0x6E94A097;
 constexpr uint32_t MOTION_VS=0x7CF9B829,COMPOSITE_VS=0xCD68ED56,BLOOM_VS=0x43007CBC;
+constexpr uint32_t WC_MOTION=0xF107EB20,WC_COMPOSITE=0xFD0F3B06,WC_BLOOM=0x87A99298;
+constexpr uint32_t WC_MOTION_VS=0x65F52AC1,WC_COMPOSITE_VS=0x18200340,WC_BLOOM_VS=0x7CB5B569;
+uint32_t family(uint32_t h){return h==WC_MOTION?MOTION:h==WC_COMPOSITE?COMPOSITE:h==WC_BLOOM?BLOOM:h;}
+bool windy(uint32_t h){return h==WC_MOTION||h==WC_COMPOSITE||h==WC_BLOOM;}
+uint32_t expected_vs(uint32_t h){switch(h){case MOTION:return MOTION_VS;case COMPOSITE:return COMPOSITE_VS;case BLOOM:return BLOOM_VS;case WC_MOTION:return WC_MOTION_VS;case WC_COMPOSITE:return WC_COMPOSITE_VS;case WC_BLOOM:return WC_BLOOM_VS;default:return 0;}}
 std::recursive_mutex mutex;
 thread_local bool busy=false;
 struct Guard{Guard(){busy=true;}~Guard(){busy=false;}};
 struct State{
  std::unordered_map<uint64_t,uint32_t> hashes;
  std::unordered_map<ra::command_list*,uint32_t> bound;
- ComPtr<ID3D11PixelShader> motion,composite,bloom;
+ ComPtr<ID3D11PixelShader> motion,composite,bloom,wc_motion,wc_composite,wc_bloom;
+ bool wc_ready=false;uint64_t wc_seen=0;
  ComPtr<ID3D11Buffer> settings;
  ComPtr<ID3D11Texture2D> full;
  ComPtr<ID3D11RenderTargetView> full_rt;
@@ -64,7 +73,7 @@ void init_pipeline(ra::device* d,ra::pipeline_layout,uint32_t n,const ra::pipeli
   if(!so[i].count||!so[i].data)continue;auto& s=*static_cast<const ra::shader_desc*>(so[i].data);
   if(!s.code||!s.code_size)continue;
   uint32_t h=crc(s.code,s.code_size);
-  if(h!=MOTION&&h!=COMPOSITE&&h!=BLOOM&&h!=MOTION_VS&&h!=COMPOSITE_VS&&h!=BLOOM_VS)continue;
+  if(!expected_vs(h)&&h!=MOTION_VS&&h!=COMPOSITE_VS&&h!=BLOOM_VS&&h!=WC_MOTION_VS&&h!=WC_COMPOSITE_VS&&h!=WC_BLOOM_VS)continue;
   std::lock_guard lock(mutex);states[d].hashes[p.handle]=h;
  }
 }
@@ -92,6 +101,9 @@ bool prepare(State& s,ID3D11Device* d,UINT h){
  if(h==MOTION&&!s.motion&&FAILED(d->CreatePixelShader(g_Motion,sizeof(g_Motion),nullptr,s.motion.GetAddressOf())))return false;
  if(h==COMPOSITE&&!s.composite&&FAILED(d->CreatePixelShader(g_Composite,sizeof(g_Composite),nullptr,s.composite.GetAddressOf())))return false;
  if(h==BLOOM&&!s.bloom&&FAILED(d->CreatePixelShader(g_Bloom,sizeof(g_Bloom),nullptr,s.bloom.GetAddressOf())))return false;
+ if(h==WC_MOTION&&!s.wc_motion&&FAILED(d->CreatePixelShader(g_WindyMotion,sizeof(g_WindyMotion),nullptr,s.wc_motion.GetAddressOf())))return false;
+ if(h==WC_COMPOSITE&&!s.wc_composite&&FAILED(d->CreatePixelShader(g_WindyComposite,sizeof(g_WindyComposite),nullptr,s.wc_composite.GetAddressOf())))return false;
+ if(h==WC_BLOOM&&!s.wc_bloom&&FAILED(d->CreatePixelShader(g_WindyBloom,sizeof(g_WindyBloom),nullptr,s.wc_bloom.GetAddressOf())))return false;
  return true;
 }
 bool allocate(State& s,ID3D11Device* d,UINT w,UINT h,DXGI_FORMAT f){
@@ -110,8 +122,9 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
  if(busy||instances!=1||firstinst!=0||count<3||count>6||cl->get_device()->get_api()!=ra::device_api::d3d11)return false;
  std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
  auto& s=it->second;auto b=s.bound.find(cl);if(b==s.bound.end())return false;
- uint32_t h=b->second;
+ uint32_t raw_hash=b->second,h=family(raw_hash);const bool wc=windy(raw_hash);
  if(h!=MOTION&&h!=COMPOSITE&&h!=BLOOM)return false;
+ if(wc&&++s.wc_seen==1)log("[Disrupt Enhanced] Windy City shader family detected (v0.1.2)");
  if(h==MOTION){s.ready=false;s.half_id.Reset();s.source_id.Reset();if(!enabled)return false;}
  if(h==COMPOSITE&&(!enabled||!s.ready)&&!grade)return false;
  if(h==BLOOM&&bloomIntensity==100&&bloomSpread==100)return false;
@@ -121,7 +134,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
  ComPtr<ID3D11PixelShader> ps;ID3D11ClassInstance* classes[256]{};UINT nc=256;
  ctx->PSGetShader(ps.GetAddressOf(),classes,&nc);for(UINT i=0;i<std::min(nc,256u);++i)if(classes[i])classes[i]->Release();
  ComPtr<ID3D11VertexShader> vs;ctx->VSGetShader(vs.GetAddressOf(),nullptr,nullptr);
- if(nc||hash(s,ps.Get())!=h||hash(s,vs.Get())!=(h==MOTION?MOTION_VS:h==COMPOSITE?COMPOSITE_VS:BLOOM_VS))return reject(s,h,0,"shader pairing or dynamic class instance");
+ if(nc||hash(s,ps.Get())!=raw_hash||hash(s,vs.Get())!=expected_vs(raw_hash))return reject(s,raw_hash,0,"shader pairing or dynamic class instance");
  ComPtr<ID3D11RenderTargetView> rt[8];ID3D11RenderTargetView* raw[8]{};ComPtr<ID3D11DepthStencilView> dsv;
  ctx->OMGetRenderTargets(8,raw,dsv.GetAddressOf());for(int i=0;i<8;++i)rt[i].Attach(raw[i]);
  if(!rt[0]||dsv)return reject(s,h,1,"missing color target or DSV present");for(int i=1;i<8;++i)if(rt[i])return reject(s,h,2,"multiple color targets");
@@ -137,28 +150,28 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
  ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());
  bool enhanced_composite=false;
  if(h==MOTION){
-  if(!view(sr[2].Get(),r2,d2)||!sizeeq(d0,d1)||!sizeeq(d1,d2)||d0.Format!=DXGI_FORMAT_R24G8_TYPELESS||d1.Format!=DXGI_FORMAT_B8G8R8A8_TYPELESS||d2.Format!=DXGI_FORMAT_R16G16_FLOAT||
-     td.Width*2!=d1.Width||td.Height*2!=d1.Height||td.Format!=DXGI_FORMAT_B8G8R8A8_TYPELESS||!cbsize(b0.Get(),256)||!cbsize(b1.Get(),688)){++s.skips;return false;}
+  if(!view(sr[2].Get(),r2,d2)||!sizeeq(d0,d1)||!sizeeq(d1,d2)||d0.Format!=DXGI_FORMAT_R24G8_TYPELESS||!bgra(d1.Format)||d2.Format!=DXGI_FORMAT_R16G16_FLOAT||
+     td.Width*2!=d1.Width||td.Height*2!=d1.Height||!bgra(td.Format)||!cbsize(b0.Get(),256)||!cbsize(b1.Get(),688))return reject(s,raw_hash,9,"motion input dimensions, formats or constants");
   if(rv.Format!=DXGI_FORMAT_B8G8R8A8_UNORM&&rv.Format!=DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)return false;
   // Skip unusual raster/blend states; avoid incomplete private output.
   ComPtr<ID3D11RasterizerState> rs;ctx->RSGetState(rs.GetAddressOf());if(rs){D3D11_RASTERIZER_DESC rd{};rs->GetDesc(&rd);if(rd.ScissorEnable)return false;}
   ComPtr<ID3D11BlendState> blend;FLOAT bf[4]{};UINT sm=0;ctx->OMGetBlendState(blend.GetAddressOf(),bf,&sm);
   if(blend){D3D11_BLEND_DESC bd{};blend->GetDesc(&bd);if(bd.RenderTarget[0].BlendEnable||bd.RenderTarget[0].RenderTargetWriteMask!=D3D11_COLOR_WRITE_ENABLE_ALL)return false;}
   if(sm!=0xffffffffu)return false;
-  if(!prepare(s,dev.Get(),h)||!allocate(s,dev.Get(),d1.Width,d1.Height,rv.Format))return false;
+  if(!prepare(s,dev.Get(),raw_hash)||!allocate(s,dev.Get(),d1.Width,d1.Height,rv.Format))return false;
  }else if(h==COMPOSITE){
   // Captures show both RGBA16F (format 10) and BGRA8 typeless (90) outputs.
   if(!sizeeq(td,d1)||d0.Width*2!=d1.Width||d0.Height*2!=d1.Height||!bgra(d0.Format)||!bgra(d1.Format)||!cbsize(b0.Get(),688)||
      !(rv.Format==DXGI_FORMAT_R16G16B16A16_FLOAT||rv.Format==DXGI_FORMAT_B8G8R8A8_UNORM||rv.Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)||
      !(td.Format==DXGI_FORMAT_R16G16B16A16_FLOAT||bgra(td.Format)))return reject(s,h,6,"composite target format, dimensions, or native constants");
-  enhanced_composite=enabled&&s.ready&&s.full_srv&&same_resource(r0.Get(),s.half_id.Get())&&same_resource(r1.Get(),s.source_id.Get())&&d1.Width==s.w&&d1.Height==s.h;
+  enhanced_composite=enabled&&s.ready&&s.wc_ready==wc&&s.full_srv&&same_resource(r0.Get(),s.half_id.Get())&&same_resource(r1.Get(),s.source_id.Get())&&d1.Width==s.w&&d1.Height==s.h;
   if(!enhanced_composite&&enabled&&s.ready)reject(s,h,7,"composite source identity mismatch");
   if(!enhanced_composite&&!grade)return false;
-  if(!prepare(s,dev.Get(),h))return reject(s,h,8,"composite shader creation failed");
+  if(!prepare(s,dev.Get(),raw_hash))return reject(s,h,8,"composite shader creation failed");
  }else{
-  if(!view(sr[2].Get(),r2,d2)||!sizeeq(td,d1)||!sizeeq(td,d2)||d0.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||d2.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||td.Format!=DXGI_FORMAT_B8G8R8A8_TYPELESS||!cbsize(b0.Get(),240)||!sr[3]||!sr[4]){++s.skips;return false;}
+  if(!view(sr[2].Get(),r2,d2)||!sizeeq(td,d1)||!sizeeq(td,d2)||d0.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||d2.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||td.Format!=DXGI_FORMAT_B8G8R8A8_TYPELESS||!cbsize(b0.Get(),wc?288:240)||!sr[3]||!sr[4]){++s.skips;return false;}
   D3D11_SHADER_RESOURCE_VIEW_DESC lut{};sr[3]->GetDesc(&lut);if(lut.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE3D)return false;
-  if(!prepare(s,dev.Get(),h))return false;
+  if(!prepare(s,dev.Get(),raw_hash))return false;
  }
  const float params[12]={shutter/100,cap*float(h==MOTION?d1.Height:td.Height)/1080,mask/100,0,
      grade?gradeStrength/100:0,saturation/100,contrast/100,temp/100,bloomIntensity/100,bloomSpread/100,0,0};
@@ -168,18 +181,18 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
   // Redirect only our private draw. Native half-res pass runs afterward.
   auto fullvp=vp;fullvp.Width=float(d1.Width);fullvp.Height=float(d1.Height);
   ID3D11RenderTargetView* frt=s.full_rt.Get();ctx->OMSetRenderTargets(1,&frt,nullptr);ctx->RSSetViewports(1,&fullvp);
-  ctx->PSSetShader(s.motion.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
+  ctx->PSSetShader(wc?s.wc_motion.Get():s.motion.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
   ID3D11RenderTargetView* original=rt[0].Get();ctx->OMSetRenderTargets(1,&original,nullptr);ctx->RSSetViewports(1,&vp);
-  s.half_id=target;s.source_id=r1;s.ready=true;
+  s.half_id=target;s.source_id=r1;s.ready=true;s.wc_ready=wc;
   if(++s.generated==1)log("[Disrupt Enhanced] First full-render-resolution 32-tap motion pass");
  }else if(h==COMPOSITE){
   ID3D11ShaderResourceView* replacement=enhanced_composite?s.full_srv.Get():sr[0].Get();ctx->PSSetShaderResources(0,1,&replacement);
-  ctx->PSSetShader(s.composite.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
+  ctx->PSSetShader(wc?s.wc_composite.Get():s.composite.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
   replacement=sr[0].Get();ctx->PSSetShaderResources(0,1,&replacement);
   s.ready=false;if(enhanced_composite&&++s.composited==1){char msg[128];sprintf_s(msg,"[Disrupt Enhanced] First native pre-HUD composite replacement: target fmt=%u view=%u",unsigned(td.Format),unsigned(rv.Format));log(msg);}
   if(grade&&++s.graded==1)log("[Disrupt Enhanced] First Urban Decay composite");
  }else{
-  ctx->PSSetShader(s.bloom.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
+  ctx->PSSetShader(wc?s.wc_bloom.Get():s.bloom.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
   if(++s.bloomed==1)log("[Disrupt Enhanced] First native bloom override");
  }
  ctx->PSSetShader(ps.Get(),nullptr,0);cb=old13.Get();ctx->PSSetConstantBuffers(13,1,&cb);
@@ -196,8 +209,9 @@ void present(reshade::api::effect_runtime* r){
  if(dirty&&GetTickCount64()-edited>500){char msg[200];sprintf_s(msg,"[Disrupt Enhanced] settings: MB=%d shutter=%.0f bloom=%.0f spread=%.0f grade=%d strength=%.0f",enabled,shutter,bloomIntensity,bloomSpread,grade,gradeStrength);log(msg);save();}
 }
 void overlay(reshade::api::effect_runtime*){
+ if(!imgui_function_table_instance())return;
  std::lock_guard lock(mutex);bool changed=false;
- ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.1 | Disrupt Lab");
+ ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.2 | Disrupt Lab");
  ImGui::Text("Full blur: %llu | Composites: %llu",ggen,gcomp);
  ImGui::Text("Bloom: %llu | Skips: %llu | %ux%u",gbloom,gskip,gw,gh);
  changed|=ImGui::Checkbox("Vector Motion Blur",&enabled);
