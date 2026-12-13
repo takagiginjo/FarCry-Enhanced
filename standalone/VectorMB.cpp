@@ -23,11 +23,14 @@
 #include "BloomCombineBytecode.h"
 #include "BloomHorizontalBytecode.h"
 #include "BloomVerticalBytecode.h"
+#include "NativeAOBytecode.h"
 using Microsoft::WRL::ComPtr;
 namespace ra=reshade::api;
 namespace {
 constexpr uint32_t MV=0x47C5C6CD,TAA=0x902DA714,ADS=0x76DF16DF,SHARP=0xF73CAD14;
 constexpr uint32_t BLOOM=0xEFFB79F3,BLOOM_H=0xFA1DB6EB,BLOOM_V=0x0E96B0E3;
+constexpr uint32_t AO=0xFB591A4C;
+constexpr const char* enhanced_overlay="FarCry Enhanced";
 struct Snapshot {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> view;
@@ -47,6 +50,10 @@ struct State {
     ComPtr<ID3D11ComputeShader> full_cs;
     ComPtr<ID3D11PixelShader> bloom_ps[3];
     ComPtr<ID3D11Buffer> bloom_cb;
+    Snapshot ao_copy;
+    ComPtr<ID3D11ComputeShader> ao_cs;
+    ComPtr<ID3D11Buffer> ao_cb;
+    uint64_t ao_count=0;
     bool full_ready=false;
     uint64_t full_count=0,bloom_count=0;
     UINT width=0,height=0;
@@ -64,7 +71,9 @@ struct Guard { Guard(){busy=true;} ~Guard(){busy=false;} };
 bool enabled=true,no_sharpen=true;
 bool native_motion=false;
 float bloom_intensity=100,bloom_radius=100;
-float silhouette_protection=0;
+float silhouette_protection=0,ao_intensity=100;
+uint64_t gui_ao_count=0;
+bool dedicated_gui=true;
 uint64_t gui_full_count=0,gui_bloom_count=0;bool gui_full_ready=false;
 int diagnostic=0; // session only: 0 off, 1 motion, 2 depth, 3 rejection, 4 passthrough marker
 bool dirty=false; ULONGLONG edited_at=0;
@@ -85,7 +94,7 @@ unsigned shader_stage(ra::pipeline_subobject_type t){
     default:return 0;}
 }
 bool priority_shader(unsigned stage,uint32_t h){
-    if(stage==2)return h==MV;
+    if(stage==2)return h==MV||h==AO;
     if(stage!=1)return false;
     switch(h){case TAA:case ADS:case SHARP:case 0xB6F50FCC:case 0xDDF90E9D:
     case 0xB3A0DB27:case 0xFA1DB6EB:case 0x0E96B0E3:case 0xF33D465D:
@@ -125,6 +134,7 @@ void save() {
     WritePrivateProfileStringW(L"VectorMB",L"NativeMotion",native_motion?L"1":L"0",ini);
     saveFloat(L"BloomIntensity",bloom_intensity);saveFloat(L"BloomRadius",bloom_radius);
     saveFloat(L"ForegroundProtection",silhouette_protection);
+    saveFloat(L"AOIntensity",ao_intensity);
     saveFloat(L"DepthRejection",depth_reject);saveFloat(L"VelocityRejection",velocity_reject);
     saveFloat(L"ColorRejection",color_reject);saveFloat(L"EdgeProtection",edge_protect);
     dirty=false;
@@ -271,16 +281,71 @@ bool reconstruct_motion(State& s,ID3D11DeviceContext* ctx) {
     if(++s.full_count==1)log("[DuniaMotion] First undilated full-resolution dispatch succeeded");
     return true;
 }
+// Replay the exact native SSBC dispatch, then adjust only its scalar visibility
+// output using a private copy. No readback or shared constant-buffer modification.
+// Guard all resources before issuing either dispatch; on mismatch use original.
+bool adjust_ao(State& s,ID3D11DeviceContext* ctx,UINT x,UINT y,UINT z){
+    if(ao_intensity==100.f||z!=1)return false;
+    ComPtr<ID3D11ShaderResourceView> input;ctx->CSGetShaderResources(0,1,input.GetAddressOf());
+    if(!typed(input.Get(),DXGI_FORMAT_R32_UINT))return false;
+    ComPtr<ID3D11UnorderedAccessView> output,edges;
+    ctx->CSGetUnorderedAccessViews(0,1,output.GetAddressOf());
+    ctx->CSGetUnorderedAccessViews(1,1,edges.GetAddressOf());
+    if(!output||!edges)return false;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC od{},ed{};output->GetDesc(&od);edges->GetDesc(&ed);
+    if(od.Format!=DXGI_FORMAT_R8_UNORM||ed.Format!=DXGI_FORMAT_R8G8_UNORM||
+       od.ViewDimension!=D3D11_UAV_DIMENSION_TEXTURE2D||od.Texture2D.MipSlice||
+       ed.ViewDimension!=D3D11_UAV_DIMENSION_TEXTURE2D||ed.Texture2D.MipSlice)return false;
+    ComPtr<ID3D11Resource> dst,src,edge;output->GetResource(dst.GetAddressOf());input->GetResource(src.GetAddressOf());edges->GetResource(edge.GetAddressOf());
+    D3D11_TEXTURE2D_DESC td{},sd{},et{};
+    if(!texture(dst.Get(),td)||!texture(src.Get(),sd)||!texture(edge.Get(),et)||
+       dst.Get()==src.Get()||dst.Get()==edge.Get()||
+       (td.Format!=DXGI_FORMAT_R8_UNORM&&td.Format!=DXGI_FORMAT_R8_TYPELESS)||
+       td.Width!=sd.Width||td.Height!=sd.Height||td.Width!=et.Width||td.Height!=et.Height||
+       !td.Width||!td.Height||x!=(td.Width+7)/8||y!=(td.Height+7)/8)return false;
+    ComPtr<ID3D11Buffer> original_cb;ctx->CSGetConstantBuffers(0,1,original_cb.GetAddressOf());
+    if(!original_cb)return false;D3D11_BUFFER_DESC bd{};original_cb->GetDesc(&bd);if(bd.ByteWidth<144)return false;
+    ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());
+    UINT support=0;if(FAILED(dev->CheckFormatSupport(DXGI_FORMAT_R8_UNORM,&support))||!(support&D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW))return false;
+    if(!s.ao_cs&&FAILED(dev->CreateComputeShader(g_NativeAO,sizeof(g_NativeAO),nullptr,s.ao_cs.GetAddressOf())))return false;
+    if(!s.ao_cb){D3D11_BUFFER_DESC cb{};cb.ByteWidth=16;cb.Usage=D3D11_USAGE_DEFAULT;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;if(FAILED(dev->CreateBuffer(&cb,nullptr,s.ao_cb.GetAddressOf())))return false;}
+    if(!s.ao_copy.view||s.ao_copy.width!=td.Width||s.ao_copy.height!=td.Height){
+        Snapshot tmp;D3D11_TEXTURE2D_DESC cd{};cd.Width=td.Width;cd.Height=td.Height;cd.ArraySize=cd.MipLevels=cd.SampleDesc.Count=1;
+        cd.Format=DXGI_FORMAT_R8_UNORM;cd.Usage=D3D11_USAGE_DEFAULT;cd.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        if(FAILED(dev->CreateTexture2D(&cd,nullptr,tmp.texture.GetAddressOf()))||FAILED(dev->CreateShaderResourceView(tmp.texture.Get(),nullptr,tmp.view.GetAddressOf())))return false;
+        tmp.width=td.Width;tmp.height=td.Height;s.ao_copy=std::move(tmp);
+    }
+    ID3D11ClassInstance* classes[256]{};UINT cn=256;ComPtr<ID3D11ComputeShader> prior;
+    ctx->CSGetShader(prior.GetAddressOf(),classes,&cn);
+    for(UINT i=0;i<std::min(cn,256u);++i)if(classes[i])classes[i]->Release();
+    if(cn||!prior)return false;
+    ComPtr<ID3D11Buffer> old;ctx->CSGetConstantBuffers(13,1,old.GetAddressOf());
+    const float values[4]={ao_intensity/100.f,0,0,0};
+    ctx->UpdateSubresource(s.ao_cb.Get(),0,nullptr,values,0,0);
+    ctx->Dispatch(x,y,z); // original shader, exactly once
+    UINT keep=UINT(-1);ID3D11UnorderedAccessView* u=nullptr;
+    ctx->CSSetUnorderedAccessViews(0,1,&u,&keep);
+    ctx->CopyResource(s.ao_copy.texture.Get(),dst.Get());
+    ID3D11ShaderResourceView* v=s.ao_copy.view.Get();ctx->CSSetShaderResources(0,1,&v);
+    u=output.Get();ctx->CSSetUnorderedAccessViews(0,1,&u,&keep);
+    ID3D11Buffer* cb=s.ao_cb.Get();ctx->CSSetConstantBuffers(13,1,&cb);
+    ctx->CSSetShader(s.ao_cs.Get(),nullptr,0);ctx->Dispatch(x,y,z);
+    ctx->CSSetShader(prior.Get(),nullptr,0);cb=old.Get();ctx->CSSetConstantBuffers(13,1,&cb);
+    v=input.Get();ctx->CSSetShaderResources(0,1,&v);
+    if(++s.ao_count==1)log("[DuniaAO] First native SSBC intensity override dispatched");
+    return true;
+}
 bool dispatch(ra::command_list* cl,uint32_t x,uint32_t y,uint32_t z) {
     if(busy)return false;
     std::lock_guard lock(mutex);auto it=states.find(cl->get_device());if(it==states.end())return false;
     auto& s=it->second;auto bound=s.bound.find(cl);
-    if(bound==s.bound.end()||(!s.trace&&bound->second.cs!=MV)||!bound->second.cs)return false;
+    if(bound==s.bound.end()||(!s.trace&&bound->second.cs!=MV&&(bound->second.cs!=AO||ao_intensity==100.f))||!bound->second.cs)return false;
     auto* ctx=context(cl);if(!ctx)return false;
     ComPtr<ID3D11ComputeShader> cs;ctx->CSGetShader(cs.GetAddressOf(),nullptr,nullptr);
     const auto h=hash(s,cs.Get());
     Guard guard;
     trace_compute(s,ctx,h,x,y,z);
+    if(h==AO)return adjust_ao(s,ctx,x,y,z);
     if(h!=MV)return false;
     s.full_ready=false;
     if(native_motion)s.full_ready=reconstruct_motion(s,ctx);
@@ -479,7 +544,7 @@ void dump_shaders(State& s) {
 void present(ra::command_queue* q,ra::swapchain*,const ra::rect*,const ra::rect*,uint32_t,const ra::rect*) {
     if(q->get_device()->get_api()!=ra::device_api::d3d11)return;
     std::lock_guard lock(mutex);auto it=states.find(q->get_device());if(it==states.end())return;
-    auto& s=it->second;gui_full_count=s.full_count;gui_bloom_count=s.bloom_count;gui_full_ready=s.full_ready;s.full_ready=false;s.last_drawn=s.done;s.ready=false;s.done=false;s.taa_target.Reset();s.producer_depth.Reset();s.producer_motion.Reset();
+    auto& s=it->second;gui_full_count=s.full_count;gui_bloom_count=s.bloom_count;gui_ao_count=s.ao_count;gui_full_ready=s.full_ready;s.full_ready=false;s.last_drawn=s.done;s.ready=false;s.done=false;s.taa_target.Reset();s.producer_depth.Reset();s.producer_motion.Reset();
     if(s.trace) {
         char m[128];sprintf_s(m,"[DuniaTrace] END frame=%llu records=%u (limit=160)",s.frames,s.trace_count);log(m);
         s.last_trace_count=s.trace_count;s.trace=false;dump_shaders(s);
@@ -510,20 +575,20 @@ void overlay(ra::effect_runtime*) {
     static bool first=true;
     if(first){first=false;log("[FarCry GUI] Settings callback entered");}
     bool en,ns,rp,pending,nm,full_live; int mode;
-    float bi,br,fp;uint64_t full_frames,bloom_passes;
+    float bi,br,fp,ai;uint64_t full_frames,bloom_passes,ao_passes;
     size_t cache_count,cache_size,dump_count,dump_missing;
     float sh,mt,rs,sa,co,te,da,dr,vr,cr,ep,sx,sy;
     GuiStats stats;
     {
         std::lock_guard lock(mutex);
         en=enabled;ns=no_sharpen;rp=rockport;mode=diagnostic;
-        nm=native_motion;bi=bloom_intensity;br=bloom_radius;fp=silhouette_protection;full_live=gui_full_ready;full_frames=gui_full_count;bloom_passes=gui_bloom_count;
+        nm=native_motion;bi=bloom_intensity;br=bloom_radius;fp=silhouette_protection;ai=ao_intensity;ao_passes=gui_ao_count;full_live=gui_full_ready;full_frames=gui_full_count;bloom_passes=gui_bloom_count;
         sh=shutter;mt=max_travel;rs=rockport_strength;sa=saturation;co=contrast;te=temperature;da=darkness;
         dr=depth_reject;vr=velocity_reject;cr=color_reject;ep=edge_protect;sx=scale_x;sy=scale_y;
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.7");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.3.8");
     ImGui::TextUnformatted("Native TAA / SDR / 100% render scale");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -571,6 +636,13 @@ void overlay(ra::effect_runtime*) {
             sprintf_s(buf,"Trace: %s | last capture: %u records",pending||stats.trace_pending?"queued":stats.trace?"capturing":"idle",stats.last_trace);ImGui::TextUnformatted(buf);
         }else ImGui::TextUnformatted("Waiting for native Dunia rendering.");
     }
+    if(ImGui::CollapsingHeader("Native SSBC Ambient Occlusion",ImGuiTreeNodeFlags_DefaultOpen)){
+        changed|=ImGui::SliderFloat("AO intensity",&ai,0,300,"%.0f%%");
+        if(ImGui::Button("Reset native AO")){ai=100;changed=true;}
+        char status[160];sprintf_s(status,"Native AO overrides: %llu",static_cast<unsigned long long>(ao_passes));ImGui::TextUnformatted(status);
+        ImGui::TextUnformatted("100% untouched | 0% neutral visibility | above 100% stronger");
+        ImGui::TextUnformatted("Requires SSBC mode and matched native pass. Radius unchanged.");
+    }
     if(ImGui::CollapsingHeader("Native HDR Bloom",ImGuiTreeNodeFlags_DefaultOpen)){
         changed|=ImGui::SliderFloat("Bloom intensity",&bi,0,300,"%.0f%%");
         changed|=ImGui::SliderFloat("Bloom radius",&br,25,250,"%.0f%%");
@@ -593,7 +665,7 @@ void overlay(ra::effect_runtime*) {
         std::lock_guard lock(mutex);
         if(changed){
             enabled=en;no_sharpen=ns;rockport=rp;shutter=sh;max_travel=mt;
-            native_motion=nm;bloom_intensity=bi;bloom_radius=br;silhouette_protection=fp;
+            native_motion=nm;bloom_intensity=bi;bloom_radius=br;silhouette_protection=fp;ao_intensity=ai;
             rockport_strength=rs;saturation=sa;contrast=co;temperature=te;darkness=da;
             depth_reject=dr;velocity_reject=vr;color_reject=cr;edge_protect=ep;scale_x=sx;scale_y=sy;
             markEdited();
@@ -607,7 +679,7 @@ void overlay(ra::effect_runtime*) {
     if(!complete){complete=true;log("[FarCry GUI] First settings callback completed");}
 }
 }
-extern "C" __declspec(dllexport) const char* NAME="FarCry VectorMB";
+extern "C" __declspec(dllexport) const char* NAME="FarCry Enhanced";
 extern "C" __declspec(dllexport) const char* DESCRIPTION="Independent native Dunia vector blur and sharpening bypass";
 BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
     if(reason==DLL_PROCESS_ATTACH) {
@@ -615,6 +687,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         GetModuleFileNameW(module,ini,MAX_PATH);
         if(auto* end=wcsrchr(ini,L'\\'))wcscpy_s(end+1,MAX_PATH-(end+1-ini),L"FarCry-VectorMB.ini");
         gui_enabled=GetPrivateProfileIntW(L"VectorMB",L"EnableGUI",1,ini)!=0;
+        dedicated_gui=GetPrivateProfileIntW(L"VectorMB",L"DedicatedGUI",1,ini)!=0;
         enabled=GetPrivateProfileIntW(L"VectorMB",L"Enabled",1,ini)!=0;
         no_sharpen=GetPrivateProfileIntW(L"VectorMB",L"DisableSharpening",1,ini)!=0;
         shutter=readFloat(L"ShutterSpeed",50,0,100);scale_x=readFloat(L"VelocityScaleX",1,-4,4);
@@ -626,6 +699,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         native_motion=GetPrivateProfileIntW(L"VectorMB",L"NativeMotion",0,ini)!=0;
         bloom_intensity=readFloat(L"BloomIntensity",100,0,300);bloom_radius=readFloat(L"BloomRadius",100,25,250);
         silhouette_protection=readFloat(L"ForegroundProtection",0,0,100);
+        ao_intensity=readFloat(L"AOIntensity",100,0,300);
         depth_reject=readFloat(L"DepthRejection",100,0,200);velocity_reject=readFloat(L"VelocityRejection",100,0,200);
         color_reject=readFloat(L"ColorRejection",100,0,200);edge_protect=readFloat(L"EdgeProtection",100,0,100);
         reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);
@@ -637,8 +711,8 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         reshade::register_event<reshade::addon_event::draw>(draw);
         reshade::register_event<reshade::addon_event::draw_indexed>(draw_indexed);
         reshade::register_event<reshade::addon_event::present>(present);
-        if(gui_enabled){reshade::register_overlay(nullptr,overlay);gui_registered=true;}
+        if(gui_enabled){reshade::register_overlay(dedicated_gui?enhanced_overlay:nullptr,overlay);gui_registered=true;}
         log(gui_registered?"[FarCry GUI] Settings overlay registered":"[FarCry GUI] Disabled by INI; hotkeys remain available");
-    } else if(reason==DLL_PROCESS_DETACH){if(gui_registered)reshade::unregister_overlay(nullptr,overlay);reshade::unregister_addon(module);}
+    } else if(reason==DLL_PROCESS_DETACH){if(gui_registered)reshade::unregister_overlay(dedicated_gui?enhanced_overlay:nullptr,overlay);reshade::unregister_addon(module);}
     return TRUE;
 }
