@@ -10,3 +10,9 @@ float4 main(float4 pos:SV_Position,float2 uv:TEXCOORD0):SV_Target{
  c.rgb=KyratPost(Color,Motion,Depth,LinearClamp,uv,float2(w,h),float2(1,1),P,G,c.rgb);
  return c;
 }
+
+// The native VS retains its original positions but its source UVs are no longer valid for SR.
+float4 CopySR(float4 pos:SV_Position):SV_Target{
+ uint w,h;Color.GetDimensions(w,h);
+ return Color.Load(int3(clamp(int2(pos.xy),0,int2(w,h)-1),0));
+}

@@ -18,6 +18,7 @@
 #include "log.h"
 #include "KyratControls.h"
 #include "KyratNativeBytecode.h"
+#include "KyratCopyBytecode.h"
 using namespace reshade::api;
 KyratControls kyrat;
 namespace {
@@ -35,7 +36,7 @@ std::unordered_map<command_list*,uint32_t>& bound=*new std::unordered_map<comman
 struct State{
  ComPtr<ID3D11Resource> velocity_target,last_color;
  ComPtr<ID3D11ShaderResourceView> motion,depth;
- ComPtr<ID3D11PixelShader> post;
+ ComPtr<ID3D11PixelShader> post,copy;
  ComPtr<ID3D11Buffer> cb;
  ComPtr<ID3D11SamplerState> sampler;
  uint64_t frames=0,resolves=0,posts=0,targets=0;
@@ -126,11 +127,20 @@ bool process(command_list* cl,UINT n,UINT instances,UINT first,INT base,UINT fi,
  if(settings.mode==Mode::DLSS&&!diag){
   if(sizeeq(td,d0))return false;
   ComPtr<ID3D11Texture2D> source=texture_behind(in[0].Get(),d0),destination=texture_behind(rt[0].Get(),td);
+  ComPtr<ID3D11Device> dev;c->GetDevice(&dev);
+  if(!st.copy&&FAILED(dev->CreatePixelShader(g_KyratCopy,sizeof(g_KyratCopy),nullptr,&st.copy)))return false;
   auto* reconstructed=scene_finder_try_dlss_copy(source.Get(),destination.Get());
   if(!reconstructed)return false; // native enlargement remains the fallback
+  D3D11_TEXTURE2D_DESC result_desc{};
+  if(!tex(reconstructed,result_desc)||!sizeeq(td,result_desc)||result_desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM)return false;
   c->PSSetShaderResources(0,1,&reconstructed);
+  // CCopyProvider's UV scale belongs to the old reduced-resolution source.
+  // Read output pixels by SV_Position instead, preserving the game's quad and target.
+  c->PSSetShader(st.copy.Get(),nullptr,0);
   if(indexed)c->DrawIndexed(n,first,base);else c->Draw(n,first);
+  c->PSSetShader(ps.Get(),nullptr,0);
   c->PSSetShaderResources(0,1,sr);
+  static bool logged=false;if(!logged){log_line("Kyrat SR direct pixel copy: %ux%u -> %ux%u",result_desc.Width,result_desc.Height,td.Width,td.Height);logged=true;}
   done=true;return true;
  }
  if(!sizeeq(td,d0))return false;
@@ -163,7 +173,7 @@ void destroy_sc(swapchain* sc,bool){std::lock_guard lock(mu);if(sc->get_device()
 int get(const char* name,int def,int lo,int hi){return std::clamp(settings_read(name,def),lo,hi);}
 void overlay(effect_runtime*){
  if(!imgui_function_table_instance())return;std::lock_guard lock(mu);
- ImGui::TextUnformatted("Far Cry 4 Enhanced v0.1.1 | experimental");
+ ImGui::TextUnformatted("Far Cry 4 Enhanced v0.1.2 | motion / SR correction");
  ImGui::Text("Frames %llu | Native post %llu | Motion resolve %llu",st.frames,st.posts,st.resolves);
  ImGui::Text("Upscaler status %d (0 waiting, 1 running, 2 failed)",int(upscaler_status()));
  int m=int(settings.mode);if(!diag&&ImGui::Combo("Reconstruction",&m,"Native\0DLAA\0DLSS\0")){
@@ -189,7 +199,7 @@ BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
   log_open(folder);settings_load(folder);CrashGuard cg("starting");if(cg.crashed_last_time()){settings.mode=Mode::Off;settings_save("enabled",0);}
   diag=get("rtss_diagnostic",0,0,2);if(diag)settings.mode=Mode::Off;
   kyrat.motion=get("motion",1,0,1);kyrat.shutter=get("shutter",50,0,100);kyrat.travel=get("travel",96,8,192);kyrat.rejection=get("rejection",75,0,100);kyrat.ca=get("ca",0,0,100);kyrat.rockport=get("rockport",0,0,100);kyrat.saturation=get("saturation",100,0,150);kyrat.contrast=get("contrast",0,-100,100);kyrat.temperature=get("temperature",0,-100,100);kyrat.sr_scale=get("sr_scale",65,0,100);
-  log_line("Kyrat Enhanced 0.1.1 API20; rtss_diagnostic=%u; no Present vtable hook or frame generation",diag);
+  log_line("Kyrat Enhanced 0.1.2 API20; rtss_diagnostic=%u; no Present vtable hook or frame generation",diag);
   if(diag==1)return TRUE;
   reshade::register_event<reshade::addon_event::init_pipeline>(init_pipe);reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipe);
   reshade::register_event<reshade::addon_event::destroy_command_list>(destroy_list);reshade::register_event<reshade::addon_event::bind_pipeline>(bind_pipe);

@@ -42,6 +42,8 @@ jobs:
           $dir=(Resolve-Path fc4-enhanced).Path
           & $fxc.FullName /nologo /T ps_5_0 /E main /Fh "$dir/KyratNativeBytecode.h" /Vn g_KyratNative "$dir/NativePost.hlsl"
           if ($LASTEXITCODE -ne 0) { throw 'Native post shader compile failed' }
+          & $fxc.FullName /nologo /T ps_5_0 /E CopySR /Fh "$dir/KyratCopyBytecode.h" /Vn g_KyratCopy "$dir/NativePost.hlsl"
+          if ($LASTEXITCODE -ne 0) { throw 'SR direct copy shader compile failed' }
           $inc=(Resolve-Path reshade/include).Path
           $imgui=(Resolve-Path reshade/deps/imgui).Path
           $ngxi=(Resolve-Path ngx/include).Path
@@ -65,9 +67,9 @@ jobs:
           Copy-Item fc4-enhanced/README.md stage/
           Copy-Item upstream/LICENSE stage/LICENSE-Upstream.txt
           Copy-Item LICENSE.md stage/LICENSE-Enhanced.md
-          Compress-Archive -Path stage/* -DestinationPath FarCry4-Enhanced-v0.1.1-exp.zip
+          Compress-Archive -Path stage/* -DestinationPath FarCry4-Enhanced-v0.1.2-exp.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry4-Enhanced-v0.1.1-exp
-          path: FarCry4-Enhanced-v0.1.1-exp.zip
+          name: FarCry4-Enhanced-v0.1.2-exp
+          path: FarCry4-Enhanced-v0.1.2-exp.zip
           if-no-files-found: error

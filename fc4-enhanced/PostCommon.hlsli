@@ -3,38 +3,61 @@ float3 KyratPost(Texture2D<float4> col, Texture2D<float2> mv, Texture2D<float> d
                  SamplerState samp, float2 uv, float2 dims, float2 mvscale,
                  float4 p, float4 g, float3 base) {
     float3 c=base;
+    // Use the same lens transformation for all samples, rather than adding an
+    // unblurred red/blue difference on top of the integrated motion result.
+    float2 r=uv*2-1;
+    float fade=saturate(min(min(uv.x,1-uv.x)*dims.x,min(uv.y,1-uv.y)*dims.y)/8);
+    float2 shift=r*dot(r,r)*p.w*1.5*dims.y/1080/dims*fade;
+    [branch] if(p.w>0) {
+        c.r=col.SampleLevel(samp,saturate(uv+shift),0).r;
+        c.b=col.SampleLevel(samp,saturate(uv-shift),0).b;
+    }
     [branch] if(p.x>0) {
         uint w,h; mv.GetDimensions(w,h);
         uint dw,dh; dep.GetDimensions(dw,dh);
         if(w>0&&h>0&&dw==w&&dh==h) {
-            int2 ip=clamp(int2(uv*float2(w,h)),0,int2(w,h)-1);
-            float2 v=mv.Load(int3(ip,0))*mvscale*p.x;
-            if(all(abs(v)<2)) {
+            int2 hi=int2(w,h)-1;
+            int2 ip=clamp(int2(uv*float2(w,h)),0,hi);
+            float2 raw=mv.Load(int3(ip,0))*mvscale;
+            float2 v=raw*p.x;
+            if(all(abs(v)<2)&&all(abs(raw)<4)) {
                 float pixels=length(v*dims);
                 v*=min(1,p.y*dims.y/1080/max(pixels,.001));
                 float d=dep.Load(int3(ip,0));
+                // FC4 reverse-Z; upstream identifies the viewmodel near d=.111.
+                // Prevent foreground/background crossing even with user depth rejection off.
+                bool nearWeapon=d>.111;
+                float2 centerV=raw*dims;
+                float speed=length(centerV);
                 if(pixels>.35) {
-                    float3 sum=c; float total=1;
+                    float3 sum=0;float total=0;
                     [loop] for(int i=0;i<32;++i) {
                         float2 q=uv+v*((i+.5)/32-.5);
                         if(any(q<0)||any(q>1))continue;
-                        int2 j=clamp(int2(q*float2(w,h)),0,int2(w,h)-1);
+                        int2 j=clamp(int2(q*float2(w,h)),0,hi);
                         float z=dep.Load(int3(j,0));
-                        float reject=smoothstep(.02,.18,abs(z-d)/max(max(abs(d),abs(z)),.00001));
-                        float weight=1-saturate(p.z)*reject;
-                        sum+=col.SampleLevel(samp,q,0).rgb*weight;total+=weight;
+                        float dz=abs(z-d)/max(max(abs(d),abs(z)),.00001);
+                        float weight=1-saturate(p.z)*smoothstep(.025,.15,dz);
+                        float2 other=mv.Load(int3(j,0))*mvscale*dims;
+                        if(!all(abs(other)<dims*4))continue;
+                        float mismatch=length(other-centerV);
+                        // Continuous vector agreement; allow small variations within the same surface.
+                        float disagreement=smoothstep(1.5+.22*speed,4+.65*speed,mismatch);
+                        weight*=1-.85*disagreement;
+                        if(nearWeapon!=(z>.111))weight*=1-smoothstep(.015,.08,dz);
+                        // Extra silhouette protection only at near-geometry discontinuities.
+                        if(nearWeapon||z>.111)weight*=1-smoothstep(.08,.30,dz)*disagreement;
+                        float3 sampleColor=col.SampleLevel(samp,q,0).rgb;
+                        [branch] if(p.w>0) {
+                            sampleColor.r=col.SampleLevel(samp,saturate(q+shift),0).r;
+                            sampleColor.b=col.SampleLevel(samp,saturate(q-shift),0).b;
+                        }
+                        sum+=sampleColor*weight;total+=weight;
                     }
-                    c=sum/total;
+                    if(total>1e-4)c=sum/total;
                 }
             }
         }
-    }
-    [branch] if(p.w>0) {
-        float2 r=uv*2-1;
-        float fade=saturate(min(min(uv.x,1-uv.x)*dims.x,min(uv.y,1-uv.y)*dims.y)/8);
-        float2 shift=r*dot(r,r)*p.w*1.5*dims.y/1080/dims*fade;
-        c.r+=col.SampleLevel(samp,saturate(uv+shift),0).r-base.r;
-        c.b+=col.SampleLevel(samp,saturate(uv-shift),0).b-base.b;
     }
     [branch] if(g.x!=0||g.y!=1||g.z!=0||g.w!=0) {
         const float3 Y=float3(.2126,.7152,.0722);
