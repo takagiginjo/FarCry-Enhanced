@@ -34,3 +34,41 @@ change('upscaler.cpp','    if (!motion_target || mod_is_drawing || !upscaler_is_
 change('upscaler.cpp','    if (texture.Width != upscaler.render_size.width || texture.Height != upscaler.render_size.height) return;','    if (!upscaler.render_size.is_empty() && (texture.Width != upscaler.render_size.width || texture.Height != upscaler.render_size.height)) return;')
 # Disable upstream auxiliary sampler and shader hooks until ported via ReShade events.
 (src/'KyratStubs.cpp').write_text('#include "ground_detail.h"\n#include "texture_detail.h"\nvoid ground_detail_set(ID3D11DeviceContext*,float){}\nvoid texture_detail_set(ID3D11DeviceContext*,int){}\n',encoding='utf-8')
+
+# Route super-resolution through the game's verified fullscreen copy instead of replacing
+# a target after an ambiguous bind. RGB(A) UAV -> native BGRA RTV via the game's own PS.
+change('upscaler.cpp','is_dlaa ? HDR : DXGI_FORMAT_B8G8R8A8_UNORM','is_dlaa ? HDR : DXGI_FORMAT_R8G8B8A8_UNORM')
+change('upscaler.h','void upscaler_run_dlss(ID3D11Texture2D* small_picture, ID3D11Texture2D* large_picture);','ID3D11ShaderResourceView* upscaler_run_dlss(ID3D11Texture2D* small_picture);')
+change('upscaler.cpp','void upscaler_run_dlss(ID3D11Texture2D* small_picture, ID3D11Texture2D* large_picture)\n{','ID3D11ShaderResourceView* upscaler_run_dlss(ID3D11Texture2D* small_picture)\n{\n    bool succeeded=false;')
+change('upscaler.cpp','if (run_dlss_and_sharpen(frame_constants())) upscaler.context->CopyResource(large_picture, upscaler.result.texture.Get());','succeeded=run_dlss_and_sharpen(frame_constants());')
+# This is the final function in the pinned file.
+u=src/'upscaler.cpp'
+t=u.read_text()
+assert t.rstrip().endswith('upscaler_end_frame();\n}')
+u.write_text(t.rstrip()[:-1]+'    return succeeded ? upscaler.result.input.Get() : nullptr;\n}\n',encoding='utf-8')
+# Remove all old heuristic writes and run DLSS only on the verified backbuffer copy.
+q=src/'scene_finder.cpp'
+t=q.read_text()
+a=t.index('static bool run_dlss_if_enlarged()')
+z=t.index('// ---- All steps together ----',a)
+t=t[:a]+'''ID3D11ShaderResourceView* scene_finder_try_dlss_copy(ID3D11Texture2D* source, ID3D11Texture2D* destination)
+{
+    if (!frame.waiting_for_dlss || !frame.small_picture || !source || !destination || upscaler_has_failed()) return nullptr;
+    D3D11_TEXTURE2D_DESC si{},di{};source->GetDesc(&si);destination->GetDesc(&di);
+    if (size_of(si)!=frame.scene_size || size_of(di)!=window_size || !is_normal_picture(si) || !is_normal_picture(di) ||
+        si.SampleDesc.Count!=1 || di.SampleDesc.Count!=1) return nullptr;
+    frame.waiting_for_dlss=false;
+    // Keep upstream's pre-SMAA color (the native caller verifies the late copy source).
+    auto* result=upscaler_run_dlss(frame.small_picture.Get());
+    upscaler_worked_last_frame=result!=nullptr;
+    frame.small_picture.Reset();frame.large_picture.Reset();
+    if(result){static bool logged=false;if(!logged){log_line("Kyrat DLSS result routed through native pre-HUD copy");logged=true;}}
+    return result;
+}
+
+'''+t[z:]
+assert t.count('bool mod_has_drawn = run_dlss_if_enlarged();')==1
+t=t.replace('bool mod_has_drawn = run_dlss_if_enlarged();','bool mod_has_drawn = false;')
+q.write_text(t,encoding='utf-8')
+with (src/'scene_finder.h').open('a',encoding='utf-8') as h:
+    h.write('\nID3D11ShaderResourceView* scene_finder_try_dlss_copy(ID3D11Texture2D* source, ID3D11Texture2D* destination);\n')

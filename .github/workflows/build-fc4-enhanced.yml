@@ -65,9 +65,9 @@ jobs:
           Copy-Item fc4-enhanced/README.md stage/
           Copy-Item upstream/LICENSE stage/LICENSE-Upstream.txt
           Copy-Item LICENSE.md stage/LICENSE-Enhanced.md
-          Compress-Archive -Path stage/* -DestinationPath FarCry4-Enhanced-v0.1.0-exp.zip
+          Compress-Archive -Path stage/* -DestinationPath FarCry4-Enhanced-v0.1.1-exp.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry4-Enhanced-v0.1.0-exp
-          path: FarCry4-Enhanced-v0.1.0-exp.zip
+          name: FarCry4-Enhanced-v0.1.1-exp
+          path: FarCry4-Enhanced-v0.1.1-exp.zip
           if-no-files-found: error
