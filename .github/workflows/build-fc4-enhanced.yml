@@ -53,7 +53,7 @@ jobs:
           $files=@('common','camera','context_state','gpu_timer','log','matrix','settings','scene_finder','low_resolution','upscaler','KyratStubs') | ForEach-Object { '"'+$src+'/'+$_+'.cpp"' }
           Push-Location $dir
           try {
-            $cmd='call "'+$vcvars+'" && cl /nologo /std:c++17 /EHsc /O2 /MT /LD /I"'+$inc+'" /I"'+$imgui+'" /I"'+$ngxi+'" /I"'+$src+'" Addon.cpp '+($files -join ' ')+' "'+$ngxl+'" d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib user32.lib advapi32.lib shell32.lib ole32.lib /link /OUT:FarCry4-Enhanced.addon64'
+            $cmd='call "'+$vcvars+'" && cl /nologo /std:c++17 /EHsc /O2 /MD /LD /I"'+$inc+'" /I"'+$imgui+'" /I"'+$ngxi+'" /I"'+$src+'" Addon.cpp '+($files -join ' ')+' "'+$ngxl+'" d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib user32.lib advapi32.lib shell32.lib ole32.lib /link /OUT:FarCry4-Enhanced.addon64'
             & cmd.exe /d /c $cmd
             if ($LASTEXITCODE -ne 0 -or !(Test-Path FarCry4-Enhanced.addon64)) { throw 'Addon compile failed' }
           } finally { Pop-Location }
