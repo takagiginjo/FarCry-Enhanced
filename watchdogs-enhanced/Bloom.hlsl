@@ -1,3 +1,4 @@
+#include "ColorGrade.hlsli"
 // Reconstructed native 6E94A097: retain exposure, filmic curve, LUT and mask.
 cbuffer Native:register(b0){float4 C[15];}
 cbuffer Settings:register(b13){float4 P;float4 G;float4 B;}
@@ -49,5 +50,5 @@ float4 main(float4 u:TEXCOORD0,float2 v:TEXCOORD1,float4 pos:SV_Position):SV_Tar
     float3 den=x*(x*C[3].x+C[3].w)+C[14].x;
     x=sqrt(max(0,(num/den+C[14].y)*C[14].z));
     x=(x*(C[1].x-1)+.5)*C[1].z;
-    return float4(LUT.Sample(S3,x).rgb,1-Mask.Sample(S1,u.xy).w);
+    return float4(GughechGrade(LUT.Sample(S3,x).rgb,G),1-Mask.Sample(S1,u.xy).w);
 }

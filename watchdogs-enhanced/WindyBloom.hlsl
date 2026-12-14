@@ -1,3 +1,4 @@
+#include "ColorGrade.hlsli"
 // Windy City 87A99298: retain native PQ LUT mapping, dither, linear output.
 cbuffer Native:register(b0){float4 C[18];}
 cbuffer Settings:register(b13){float4 P;float4 G;float4 B;}
@@ -46,7 +47,7 @@ float4 main(float4 pos:SV_Position,float2 uv:uv,float2 buv:uvBloom):SV_Target{
     x=pow(max(x,0)*.01,.1593017578125);
     x=saturate(pow((.8359375+18.8515625*x)/(1+18.6875*x),78.84375));
     x=(x*(C[1].x-1)+.5)*C[1].z;
-    x=LUT.Sample(S3,x).rgb;
+    x=GughechGrade(LUT.Sample(S3,x).rgb,G);
     float3 srgb=lerp(1.055*pow(abs(x),1.0/2.4)-.055,12.92*x,step(x,.0031308));
     srgb=saturate(srgb+(frac(dot(pos.xy,float2(.754878,.569840)))-.5)/255);
     x=lerp(pow((srgb+.055)/1.055,2.4),srgb/12.92,step(srgb,.04045));

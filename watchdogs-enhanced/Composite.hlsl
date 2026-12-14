@@ -10,12 +10,5 @@ float4 main(float2 uv:TEXCOORD0,float4 pos:SV_Position):SV_Target{
     float4 r=lerp(c,b,b.a);
     float vignette=1-.75*length(uv*2-1);
     r.rgb=lerp(r.rgb,r.rgb*vignette*1.6,saturate(.25*M[41].z+.75*M[42].y));
-    float3 orig=r.rgb;
-    float3 x=saturate(orig);
-    float l=dot(x,float3(.2126,.7152,.0722));
-    x=lerp(l.xxx,x,G.y);
-    x=lerp(x,x*x*(3-2*x),G.z);
-    x=saturate(x+float3(.06,.008,-.06)*G.w*(1-.5*l));
-    r.rgb=lerp(orig,x,saturate(G.x));
     return r;
 }
