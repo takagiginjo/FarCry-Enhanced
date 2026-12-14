@@ -133,7 +133,7 @@ float dlss_shutter_scale=65;
 bool rockport=false;
 float rockport_strength=65;
 float saturation=73,contrast=30,temperature=-100,darkness=0;
-float depth_reject=100,velocity_reject=100,color_reject=100,edge_protect=100;
+float depth_reject=100,velocity_reject=100,color_reject=100,edge_protect=100,weapon_protect=100;
 wchar_t ini[MAX_PATH]{};
 bool keys[6]{};
 bool key(int n,int vk) { bool v=(GetAsyncKeyState(vk)&0x8000)!=0;bool hit=v&&!keys[n];keys[n]=v;return hit; }
@@ -164,7 +164,7 @@ void save() {
     WritePrivateProfileStringW(L"VectorMB",L"AOMode",ao_mode==1?L"1":L"0",ini);
     WritePrivateProfileStringW(L"VectorMB",L"GTAOQuality",gtao_quality==0?L"0":gtao_quality==1?L"1":L"2",ini);
     saveFloat(L"DepthRejection",depth_reject);saveFloat(L"VelocityRejection",velocity_reject);
-    saveFloat(L"ColorRejection",color_reject);saveFloat(L"EdgeProtection",edge_protect);
+    saveFloat(L"ColorRejection",color_reject);saveFloat(L"EdgeProtection",edge_protect);saveFloat(L"WeaponProtection",weapon_protect);
     dirty=false;
 }
 void markEdited() {dirty=true;edited_at=GetTickCount64();}
@@ -585,7 +585,7 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
     float cb[20]={float(td.Width),float(td.Height),(shutter/100)*(dlss_shutter_scale/100),diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
         scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
         saturation/100,contrast/100,temperature/100,darkness/100,
-        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,0};
+        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,weapon_protect/100.f};
     if(post_manual_state){
         // Avoid wholesale context state resets, which may desynchronise other hooks.
         // Do not touch unrelated CS resources, samplers, vertex buffers or UAVs.
@@ -746,7 +746,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     float cb[20]={float(td.Width),float(td.Height),shutter/100,diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
         scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
         saturation/100,contrast/100,temperature/100,darkness/100,
-        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,0};
+        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,weapon_protect/100.f};
     ID3D11ShaderResourceView* lens_source=prefilter_ca(s,ctx,dev.Get(),t0.Get(),cb,td.Width,td.Height);
     ctx->UpdateSubresource(s.cb.Get(),0,nullptr,cb,0,0);
     ID3D11Buffer* buffer=s.cb.Get();
@@ -832,18 +832,18 @@ void overlay(ra::effect_runtime*) {
     bool en,ns,rp,pending,nm,full_live,up; int mode;
     float bi,br,ai,gr,eb,bs,ca,gsf;int am,gq;uint64_t full_frames,bloom_passes,ao_passes,post_passes,gtao_passes,gtao_skips;
     size_t cache_count,cache_size,dump_count,dump_missing;
-    float sh,ds,mt,rs,sa,co,te,da,dr,vr,cr,ep,sx,sy;
+    float sh,ds,mt,rs,sa,co,te,da,dr,vr,cr,ep,sx,sy,wp;
     GuiStats stats;
     {
         std::lock_guard lock(mutex);
         en=enabled;ns=no_sharpen;rp=rockport;mode=diagnostic;
         nm=native_motion;bi=bloom_intensity;br=bloom_radius;bs=bloom_softness;ca=ca_strength;ai=ao_intensity;gr=gtao_radius;gsf=gtao_softness;eb=edge_blur;am=ao_mode;gq=gtao_quality;gtao_passes=gui_gtao_count;gtao_skips=gui_gtao_skip;ao_passes=gui_ao_count;up=upscale_route;post_passes=gui_post_count;full_live=gui_full_ready;full_frames=gui_full_count;bloom_passes=gui_bloom_count;
         sh=shutter;ds=dlss_shutter_scale;mt=max_travel;rs=rockport_strength;sa=saturation;co=contrast;te=temperature;da=darkness;
-        dr=depth_reject;vr=velocity_reject;cr=color_reject;ep=edge_protect;sx=scale_x;sy=scale_y;
+        dr=depth_reject;vr=velocity_reject;cr=color_reject;ep=edge_protect;sx=scale_x;sy=scale_y;wp=weapon_protect;
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.6 CA optimization");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.7 Kyrat weapon protection");
     ImGui::TextUnformatted("Native TAA / SDR | experimental reduced-scale pre-HUD route");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -854,7 +854,8 @@ void overlay(ra::effect_runtime*) {
         changed|=ImGui::SliderFloat("Maximum travel at 1080p",&mt,1,96,"%.0f px");
         changed|=ImGui::Checkbox("Bypass sharpening when effects are off",&ns);
         ImGui::TextUnformatted("32 continuous subpixel shutter samples");
-        ImGui::TextUnformatted("Original v0.3.6 rejection; no experimental silhouette guard.");
+        changed|=ImGui::SliderFloat("Weapon protection (Kyrat)",&wp,0,100,"%.0f%%");
+        ImGui::TextUnformatted("Near-geometry boundary guard; 0% restores v0.5.6.");
         changed|=ImGui::Checkbox("Experimental full-resolution native motion",&nm);
         changed|=ImGui::Checkbox("Early DLSS motion blur (experimental)",&up);
         changed|=ImGui::SliderFloat("DLSS shutter multiplier",&ds,0,100,"%.0f%%");
@@ -886,7 +887,7 @@ void overlay(ra::effect_runtime*) {
         changed|=ImGui::SliderFloat("Edge protection",&ep,0,100,"%.0f%%");
         changed|=ImGui::SliderFloat("Velocity X scale",&sx,-4,4,"%.2f");
         changed|=ImGui::SliderFloat("Velocity Y scale",&sy,-4,4,"%.2f");
-        if(ImGui::Button("Reset blur diagnostics")){mode=0;dr=vr=cr=ep=100;sx=sy=1;mt=24;changed=diag_changed=true;}
+        if(ImGui::Button("Reset blur diagnostics")){mode=0;dr=vr=cr=ep=wp=100;sx=sy=1;mt=24;changed=diag_changed=true;}
         if(stats.valid) {
             char buf[256];
             sprintf_s(buf,"Last frame replacement: %s",stats.last_drawn?"executed":"not executed");ImGui::TextUnformatted(buf);
@@ -943,7 +944,7 @@ void overlay(ra::effect_runtime*) {
             native_motion=nm;bloom_intensity=bi;bloom_radius=br;bloom_softness=bs;ca_strength=ca;ao_intensity=ai;upscale_route=up;
             ao_mode=am;gtao_quality=gq;gtao_radius=gr;gtao_softness=gsf;edge_blur=eb;
             rockport_strength=rs;saturation=sa;contrast=co;temperature=te;darkness=da;
-            depth_reject=dr;velocity_reject=vr;color_reject=cr;edge_protect=ep;scale_x=sx;scale_y=sy;
+            depth_reject=dr;velocity_reject=vr;color_reject=cr;edge_protect=ep;scale_x=sx;scale_y=sy;weapon_protect=wp;
             markEdited();
         }
         if(diag_changed)diagnostic=mode;
@@ -986,7 +987,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         gtao_quality=int(std::min(2u,GetPrivateProfileIntW(L"VectorMB",L"GTAOQuality",1,ini)));
         gtao_radius=readFloat(L"GTAORadius",100,25,250);gtao_softness=readFloat(L"GTAOSoftness",60,0,100);edge_blur=readFloat(L"MotionEdgeBlend",50,0,100);
         depth_reject=readFloat(L"DepthRejection",100,0,200);velocity_reject=readFloat(L"VelocityRejection",100,0,200);
-        color_reject=readFloat(L"ColorRejection",100,0,200);edge_protect=readFloat(L"EdgeProtection",100,0,100);
+        color_reject=readFloat(L"ColorRejection",100,0,200);edge_protect=readFloat(L"EdgeProtection",100,0,100);weapon_protect=readFloat(L"WeaponProtection",100,0,100);
         char rtss_msg[100];sprintf_s(rtss_msg,"[FarCry RTSS diagnostic] Mode=%u PassBypass=%u",rtss_mode,rtss_mask);log(rtss_msg);
         if(rtss_mode>=4)return TRUE;
         reshade::register_event<reshade::addon_event::init_pipeline>(init_pipeline);

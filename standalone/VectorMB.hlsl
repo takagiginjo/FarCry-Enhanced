@@ -56,6 +56,24 @@ float motionConfidence(float2 q,float2 v){
     float weight=1-smoothstep(.28,.95,diff*max(1,Reject.y));
     return lerp(1,weight,saturate(Reject.y));
 }
+// FC4-inspired near-geometry guard. FC5's own device-depth is reverse-Z
+// (sky = zero); always use the independently captured device depth even when
+// the full-resolution motion texture carries linear depth. No absolute FC4
+// .111 boundary: use a gradual near-depth gate plus relative discontinuity.
+float rawDepthAt(float2 uv,uint2 ds){return Depth.Load(int3(pixel(uv,ds),0));}
+float weaponConfidence(float a,float b,float2 v,float2 q){
+    [branch] if(Native.w<=0)return 1;
+    if(!isfinite(a)||!isfinite(b)||a<0||b<0||a>1||b>1)return 0;
+    float nearWeight=smoothstep(.035,.12,max(a,b));
+    if(nearWeight<.001)return 1;
+    float gap=abs(a-b)/max(max(a,b),1e-6);
+    float unit=max(Params.y/1080,.001),speed=length(v)/unit;
+    float mismatch=length(q-v)/unit;
+    float disagreement=smoothstep(1.5+.22*speed,4+.65*speed,mismatch);
+    float boundary=smoothstep(.08,.30,gap);
+    float cross=smoothstep(.015,.08,gap)*smoothstep(.03,.12,abs(a-b));
+    return 1-saturate(Native.w)*nearWeight*max(cross,boundary*disagreement);
+}
 // Subpixel radial lens dispersion in scene samples, before shutter integration.
 // No displacement at the centre; edge taper avoids sampling beyond the frame.
 float3 lensSample(int2 p,uint2 sz){
@@ -74,7 +92,7 @@ float3 lensSample(int2 p,uint2 sz){
              lerp(Scene.Load(int3(clamp(a+int2(0,1),0,hi),0)).b,Scene.Load(int3(clamp(a+1,0,hi),0)).b,t.x),t.y);
     return c;
 }
-float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float2 grad,float2 centerUV,float edge,float3 fallback){
+float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float2 grad,float2 centerUV,float edge,float3 fallback,uint2 ms,float2 v,float rawCenter){
     // Manual bilinear sampling avoids dependency on any game sampler state.
     // Reject individual bilinear contributors across depth boundaries.
     float2 f=uv*float2(sceneSize)-.5;
@@ -89,6 +107,9 @@ float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float
             // protection only matters around geometry discontinuities.
             if(Reject.w>0.001&&Reject.x>0.001&&edge>0.08)
                 w*=depthConfidence(puv,depthSize,plane,grad,(puv-centerUV)*float2(depthSize),edge);
+            [branch] if(Native.w>0&&rawCenter>.035){
+                w*=weaponConfidence(rawCenter,rawDepthAt(puv,depthSize),v,velocity(puv,ms));
+            }
             sum+=lensSample(p,sceneSize)*w;weight+=w;
         }
     }
@@ -99,6 +120,7 @@ float3 filteredScene(float2 uv,uint2 sceneSize,uint2 depthSize,float plane,float
 float3 blendMotionEdge(float3 base,float2 uv,uint2 ms,uint2 ds,uint2 ss,float2 v,float z){
     if(Native.y<=0||Params.z<=0||!validDepth(z))return base;
     float plane=planeDepth(z),scale=max(abs(plane),1e-6);
+    float rawCenter=Native.w>0?rawDepthAt(uv,ds):0;
     float3 accum=0;float total=0;
     const int2 offsets[8]={int2(-1,0),int2(1,0),int2(0,-1),int2(0,1),int2(-1,-1),int2(1,-1),int2(-1,1),int2(1,1)};
     [unroll]for(int i=0;i<8;i++){
@@ -121,6 +143,7 @@ float3 blendMotionEdge(float3 base,float2 uv,uint2 ms,uint2 ds,uint2 ss,float2 v
         float lateral=length(dpix-dot(dpix,travel/len)*(travel/len));
         float hit=(1-smoothstep(.5,1.75,lateral))* (1-smoothstep(len*.5,len*.5+1.0,along));
         float weight=hit*discontinuity;
+        [branch] if(Native.w>0)weight*=weaponConfidence(rawCenter,rawDepthAt(q,ds),v,nv);
         accum+=lensSample(pixel(q,ss),ss)*weight;total+=weight;
     }
     return total>1e-5?lerp(base,accum/total,saturate(Native.y)*.4*saturate(total)):base;
@@ -153,6 +176,7 @@ float4 Blur(float4 pos){
     float distance=length(travel);
     if(distance<.35&&Params.w<3.5)return float4(blendMotionEdge(center.rgb,uv,ms,ds,ss,v,z),center.a);
     float plane=planeDepth(z);
+    float rawCenter=Native.w>0?rawDepthAt(uv,ds):0;
     float2 grad=Reject.x>0?depthSlope(uv,ds,plane):float2(0,0);
     float2 px=1.0/float2(ds);
     float edge=0;
@@ -175,10 +199,12 @@ float4 Blur(float4 pos){
         float kernel=1-.35*abs(t)*2;
         possible+=kernel;
         float d=depthConfidence(q,ds,plane,grad,(q-uv)*float2(ds),edge);
-        float m=motionConfidence(velocity(q,ms),v);
+        float2 qv=velocity(q,ms);
+        float m=motionConfidence(qv,v);
         float weight=d*m;
+        [branch] if(Native.w>0)weight*=weaponConfidence(rawCenter,rawDepthAt(q,ds),v,qv);
         if(weight<.001)continue;
-        float3 tap=filteredScene(q,ss,ds,plane,grad,uv,edge,center.rgb);
+        float3 tap=filteredScene(q,ss,ds,plane,grad,uv,edge,center.rgb,ms,v,rawCenter);
         // Color is only a secondary clue at ambiguous geometry boundaries.
         // Ordinary texture details must blur even if their contrast is high.
         float3 delta=abs(tap-center.rgb),hi=max(abs(tap),abs(center.rgb));
