@@ -1,0 +1,73 @@
+name: Build Far Cry 4 Enhanced
+on:
+  push:
+    branches: [fc4-probe]
+    paths: ['fc4-enhanced/**', '.github/workflows/build-fc4-enhanced.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          git clone https://github.com/s1910238061/FarCry4-DLSS.git upstream
+          if ($LASTEXITCODE -ne 0) { throw 'FC4 source clone failed' }
+          git -C upstream checkout --detach 41debd3a869329e584679b3b53b0b9827950c0c93ff38e9b7a8922d947712647
+          if ($LASTEXITCODE -ne 0) { throw 'FC4 source revision not available' }
+          git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git reshade
+          if ($LASTEXITCODE -ne 0) { throw 'ReShade clone failed' }
+          git -C reshade submodule update --init --depth 1 deps/imgui
+          if ($LASTEXITCODE -ne 0) { throw 'ImGui checkout failed' }
+          git clone https://github.com/NVIDIA/DLSS.git ngx
+          if ($LASTEXITCODE -ne 0) { throw 'NGX SDK clone failed' }
+          git -C ngx checkout --detach 9981c6350dc58c0ce21f024fd65e31e851c31689
+          if ($LASTEXITCODE -ne 0) { throw 'NGX SDK checkout failed' }
+      - name: Patch upstream temporal core
+        shell: pwsh
+        run: |
+          python fc4-enhanced/prepare.py upstream
+          if ($LASTEXITCODE -ne 0) { throw 'Source patch failed' }
+          Copy-Item fc4-enhanced/KyratControls.h upstream/src/
+      - name: Compile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $fxc=Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'FXC missing' }
+          $dir=(Resolve-Path fc4-enhanced).Path
+          & $fxc.FullName /nologo /T ps_5_0 /E main /Fh "$dir/KyratNativeBytecode.h" /Vn g_KyratNative "$dir/NativePost.hlsl"
+          if ($LASTEXITCODE -ne 0) { throw 'Native post shader compile failed' }
+          $inc=(Resolve-Path reshade/include).Path
+          $imgui=(Resolve-Path reshade/deps/imgui).Path
+          $ngxi=(Resolve-Path ngx/include).Path
+          $ngxl=(Resolve-Path ngx/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib).Path
+          $src=(Resolve-Path upstream/src).Path
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars=Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+          $files=@('common','camera','context_state','gpu_timer','log','matrix','settings','scene_finder','low_resolution','upscaler','KyratStubs') | ForEach-Object { '"'+$src+'/'+$_+'.cpp"' }
+          Push-Location $dir
+          try {
+            $cmd='call "'+$vcvars+'" && cl /nologo /std:c++17 /EHsc /O2 /MT /LD /I"'+$inc+'" /I"'+$imgui+'" /I"'+$ngxi+'" /I"'+$src+'" Addon.cpp '+($files -join ' ')+' "'+$ngxl+'" d3d11.lib dxgi.lib d3dcompiler.lib dxguid.lib user32.lib advapi32.lib shell32.lib ole32.lib /link /OUT:FarCry4-Enhanced.addon64'
+            & cmd.exe /d /c $cmd
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path FarCry4-Enhanced.addon64)) { throw 'Addon compile failed' }
+          } finally { Pop-Location }
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage/bin | Out-Null
+          Copy-Item fc4-enhanced/FarCry4-Enhanced.addon64,fc4-enhanced/Kyrat.ini stage/bin/
+          Copy-Item fc4-enhanced/README.md stage/
+          Copy-Item upstream/LICENSE stage/LICENSE-Upstream.txt
+          Copy-Item LICENSE.md stage/LICENSE-Enhanced.md
+          Compress-Archive -Path stage/* -DestinationPath FarCry4-Enhanced-v0.1.0-exp.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FarCry4-Enhanced-v0.1.0-exp
+          path: FarCry4-Enhanced-v0.1.0-exp.zip
+          if-no-files-found: error

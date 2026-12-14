@@ -1,0 +1,10 @@
+#pragma once
+struct KyratControls {
+ int motion=1,shutter=50,travel=96,rejection=75,ca=0,rockport=0,saturation=100,contrast=0,temperature=0,sr_scale=65;
+};
+extern KyratControls kyrat;
+inline void kyrat_params(float* p,float* g,bool vectors,bool sr){
+ p[0]=kyrat.motion&&vectors?kyrat.shutter*.01f*(sr?kyrat.sr_scale*.01f:1.f):0.f;
+ p[1]=float(kyrat.travel);p[2]=kyrat.rejection*.01f;p[3]=kyrat.ca*.01f;
+ g[0]=kyrat.rockport*.01f;g[1]=kyrat.saturation*.01f;g[2]=kyrat.contrast*.01f;g[3]=kyrat.temperature*.01f;
+}
