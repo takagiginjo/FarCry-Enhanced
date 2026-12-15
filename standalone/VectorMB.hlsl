@@ -1,6 +1,6 @@
 // FarCry VectorMB standalone: native R8G8 encoded velocity, independent depth.
 // Motion decode based on HenDGS/fc5-dlss v1.1.1 Luma_PrepareInputs.hlsl.
-cbuffer Settings : register(b0) { float4 Params; float4 Extra; float4 Grade; float4 Reject; float4 Native; };
+cbuffer Settings : register(b0) { float4 Params; float4 Extra; float4 Grade; float4 Reject; float4 Native; float4 Quality; };
 Texture2D<float4> Scene : register(t0);
 Texture2D<float4> Encoded : register(t1);
 Texture2D<float> Depth : register(t2);
@@ -188,11 +188,12 @@ float4 Blur(float4 pos){
         float ny=abs(planeAt(uv-float2(0,px.y),ds,plane)-plane+grad.y)/scale;
         edge=smoothstep(.025,.15,max(max(ex,ey),max(nx,ny)));
     }
-    // 32 evenly spaced midpoint samples over a continuous shutter interval.
+    // 16 or 24 evenly spaced midpoint samples over a continuous shutter interval.
     // Do not terminate a side because one sample crosses a different surface.
     float3 sum=0;float total=0,possible=0;
-    [loop]for(int i=0;i<32;++i){
-        float t=(i+.5)/32.0-.5;
+    int samples=Quality.x>=.5?24:16;
+    [loop]for(int i=0;i<samples;++i){
+        float t=(i+.5)/float(samples)-.5;
         float2 q=uv+travel*t/Params.xy;
         if(any(q<=0)||any(q>=1))continue;
         // Mild tent exposure, not a heavily center-weighted smear.

@@ -129,6 +129,7 @@ size_t last_dump_count=0,last_dump_missing=0;
 struct GuiStats { bool valid=false,last_drawn=false,trace=false,trace_pending=false; UINT width=0,height=0,mw=0,mh=0,dw=0,dh=0,last_trace=0; uint64_t producers=0,captures=0,draws=0,skips=0; };
 GuiStats gui_stats;
 float shutter=50,scale_x=1,scale_y=1,max_travel=24;
+int mb_quality=0;
 float dlss_shutter_scale=65;
 bool rockport=false;
 float rockport_strength=65;
@@ -151,7 +152,7 @@ void save() {
     WritePrivateProfileStringW(L"VectorMB",L"Enabled",enabled?L"1":L"0",ini);
     WritePrivateProfileStringW(L"VectorMB",L"DisableSharpening",no_sharpen?L"1":L"0",ini);
     WritePrivateProfileStringW(L"VectorMB",L"RockportEnabled",rockport?L"1":L"0",ini);
-    saveFloat(L"ShutterSpeed",shutter);saveFloat(L"DLSSShutterScale",dlss_shutter_scale);saveFloat(L"VelocityScaleX",scale_x);
+    saveFloat(L"MotionBlurQuality",float(mb_quality));saveFloat(L"ShutterSpeed",shutter);saveFloat(L"DLSSShutterScale",dlss_shutter_scale);saveFloat(L"VelocityScaleX",scale_x);
     saveFloat(L"VelocityScaleY",scale_y);saveFloat(L"MaxTravel1080p",max_travel);
     saveFloat(L"RockportStrength",rockport_strength);saveFloat(L"Saturation",saturation);
     saveFloat(L"Contrast",contrast);saveFloat(L"Temperature",temperature);saveFloat(L"Darkness",darkness);
@@ -507,7 +508,7 @@ bool native_bloom(State& s,ID3D11DeviceContext* ctx,uint32_t h,UINT count,UINT i
 // Private fp16 image retains interpolated color without an extra UNORM quantization.
 // No context state swap or ClearState, and no changes to the game's temporal history.
 ID3D11ShaderResourceView* prefilter_ca(State& s,ID3D11DeviceContext* ctx,ID3D11Device* dev,
-    ID3D11ShaderResourceView* source,float (&params)[20],UINT w,UINT h){
+    ID3D11ShaderResourceView* source,float (&params)[24],UINT w,UINT h){
     if(!ca_prefilter||params[18]<=0.f||params[3]!=1.f||params[2]<=0.f||!source)return source;
     ComPtr<ID3D11DeviceContext1> c1;
     if(FAILED(ctx->QueryInterface(IID_PPV_ARGS(c1.GetAddressOf()))))return source;
@@ -575,17 +576,17 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
     }
     if(!s.post_vs&&FAILED(dev->CreateVertexShader(g_Fullscreen,sizeof(g_Fullscreen),nullptr,s.post_vs.GetAddressOf())))return false;
     if(!s.ps&&FAILED(dev->CreatePixelShader(g_VectorMB,sizeof(g_VectorMB),nullptr,s.ps.GetAddressOf())))return false;
-    if(!s.cb){D3D11_BUFFER_DESC b{};b.ByteWidth=80;b.Usage=D3D11_USAGE_DEFAULT;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;if(FAILED(dev->CreateBuffer(&b,nullptr,s.cb.GetAddressOf())))return false;}
+    if(!s.cb){D3D11_BUFFER_DESC b{};b.ByteWidth=96;b.Usage=D3D11_USAGE_DEFAULT;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;if(FAILED(dev->CreateBuffer(&b,nullptr,s.cb.GetAddressOf())))return false;}
     if(!s.post_scene.view||s.post_scene.width!=td.Width||s.post_scene.height!=td.Height){
         Snapshot tmp;D3D11_TEXTURE2D_DESC cd{};cd.Width=td.Width;cd.Height=td.Height;cd.MipLevels=cd.ArraySize=cd.SampleDesc.Count=1;
         cd.Format=DXGI_FORMAT_R8G8B8A8_UNORM;cd.Usage=D3D11_USAGE_DEFAULT;cd.BindFlags=D3D11_BIND_SHADER_RESOURCE;
         if(FAILED(dev->CreateTexture2D(&cd,nullptr,tmp.texture.GetAddressOf()))||FAILED(dev->CreateShaderResourceView(tmp.texture.Get(),nullptr,tmp.view.GetAddressOf())))return false;
         tmp.width=td.Width;tmp.height=td.Height;s.post_scene=std::move(tmp);
     }
-    float cb[20]={float(td.Width),float(td.Height),(shutter/100)*(dlss_shutter_scale/100),diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
+    float cb[24]={float(td.Width),float(td.Height),(shutter/100)*(dlss_shutter_scale/100),diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
         scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
         saturation/100,contrast/100,temperature/100,darkness/100,
-        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,weapon_protect/100.f};
+        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,weapon_protect/100.f,float(mb_quality),0,0,0};
     if(post_manual_state){
         // Avoid wholesale context state resets, which may desynchronise other hooks.
         // Do not touch unrelated CS resources, samplers, vertex buffers or UAVs.
@@ -732,7 +733,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());
     if(!s.ps&&FAILED(dev->CreatePixelShader(g_VectorMB,sizeof(g_VectorMB),nullptr,s.ps.GetAddressOf())))return false;
     if(!s.cb) {
-        D3D11_BUFFER_DESC bd{};bd.ByteWidth=80;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_BUFFER_DESC bd{};bd.ByteWidth=96;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         if(FAILED(dev->CreateBuffer(&bd,nullptr,s.cb.GetAddressOf())))return false;
     }
     // Preserve original PS and dynamic linkage; skip if class instances exist.
@@ -743,10 +744,10 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     ID3D11ShaderResourceView* saved[3]{};ctx->PSGetShaderResources(0,3,saved);
     ComPtr<ID3D11Buffer> prevcb;ctx->PSGetConstantBuffers(0,1,prevcb.GetAddressOf());
     const bool use_full=native_motion&&s.full_ready&&s.full.width==td.Width&&s.full.height==td.Height;
-    float cb[20]={float(td.Width),float(td.Height),shutter/100,diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
+    float cb[24]={float(td.Width),float(td.Height),shutter/100,diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
         scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
         saturation/100,contrast/100,temperature/100,darkness/100,
-        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,weapon_protect/100.f};
+        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,weapon_protect/100.f,float(mb_quality),0,0,0};
     ID3D11ShaderResourceView* lens_source=prefilter_ca(s,ctx,dev.Get(),t0.Get(),cb,td.Width,td.Height);
     ctx->UpdateSubresource(s.cb.Get(),0,nullptr,cb,0,0);
     ID3D11Buffer* buffer=s.cb.Get();
@@ -829,21 +830,21 @@ void overlay(ra::effect_runtime*) {
     if(!imgui_function_table_instance())return;
     static bool first=true;
     if(first){first=false;log("[FarCry GUI] Settings callback entered");}
-    bool en,ns,rp,pending,nm,full_live,up; int mode;
+    bool en,ns,rp,pending,nm,full_live,up; int mode,quality;
     float bi,br,ai,gr,eb,bs,ca,gsf;int am,gq;uint64_t full_frames,bloom_passes,ao_passes,post_passes,gtao_passes,gtao_skips;
     size_t cache_count,cache_size,dump_count,dump_missing;
     float sh,ds,mt,rs,sa,co,te,da,dr,vr,cr,ep,sx,sy,wp;
     GuiStats stats;
     {
         std::lock_guard lock(mutex);
-        en=enabled;ns=no_sharpen;rp=rockport;mode=diagnostic;
+        en=enabled;ns=no_sharpen;rp=rockport;mode=diagnostic;quality=mb_quality;
         nm=native_motion;bi=bloom_intensity;br=bloom_radius;bs=bloom_softness;ca=ca_strength;ai=ao_intensity;gr=gtao_radius;gsf=gtao_softness;eb=edge_blur;am=ao_mode;gq=gtao_quality;gtao_passes=gui_gtao_count;gtao_skips=gui_gtao_skip;ao_passes=gui_ao_count;up=upscale_route;post_passes=gui_post_count;full_live=gui_full_ready;full_frames=gui_full_count;bloom_passes=gui_bloom_count;
         sh=shutter;ds=dlss_shutter_scale;mt=max_travel;rs=rockport_strength;sa=saturation;co=contrast;te=temperature;da=darkness;
         dr=depth_reject;vr=velocity_reject;cr=color_reject;ep=edge_protect;sx=scale_x;sy=scale_y;wp=weapon_protect;
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.7 Kyrat weapon protection");
+    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.8 Motion Blur Quality");
     ImGui::TextUnformatted("Native TAA / SDR | experimental reduced-scale pre-HUD route");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -853,9 +854,9 @@ void overlay(ra::effect_runtime*) {
         ImGui::TextUnformatted("0% original blur; blends moving neighbours at sharp depth boundaries.");
         changed|=ImGui::SliderFloat("Maximum travel at 1080p",&mt,1,96,"%.0f px");
         changed|=ImGui::Checkbox("Bypass sharpening when effects are off",&ns);
-        ImGui::TextUnformatted("32 continuous subpixel shutter samples");
+        changed|=ImGui::SliderInt("Motion Blur Quality",&quality,0,1,quality?"Quality (24 samples)":"Performance (16 samples)");
         changed|=ImGui::SliderFloat("Weapon protection (Kyrat)",&wp,0,100,"%.0f%%");
-        ImGui::TextUnformatted("Near-geometry boundary guard; 0% restores v0.5.6.");
+        ImGui::TextUnformatted("Near-geometry boundary guard; 0% disables weapon protection.");
         changed|=ImGui::Checkbox("Experimental full-resolution native motion",&nm);
         changed|=ImGui::Checkbox("Early DLSS motion blur (experimental)",&up);
         changed|=ImGui::SliderFloat("DLSS shutter multiplier",&ds,0,100,"%.0f%%");
@@ -940,7 +941,7 @@ void overlay(ra::effect_runtime*) {
     {
         std::lock_guard lock(mutex);
         if(changed){
-            enabled=en;no_sharpen=ns;rockport=rp;shutter=sh;dlss_shutter_scale=ds;max_travel=mt;
+            enabled=en;no_sharpen=ns;rockport=rp;shutter=sh;mb_quality=quality;dlss_shutter_scale=ds;max_travel=mt;
             native_motion=nm;bloom_intensity=bi;bloom_radius=br;bloom_softness=bs;ca_strength=ca;ao_intensity=ai;upscale_route=up;
             ao_mode=am;gtao_quality=gq;gtao_radius=gr;gtao_softness=gsf;edge_blur=eb;
             rockport_strength=rs;saturation=sa;contrast=co;temperature=te;darkness=da;
@@ -973,6 +974,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         enabled=GetPrivateProfileIntW(L"VectorMB",L"Enabled",1,ini)!=0;
         no_sharpen=GetPrivateProfileIntW(L"VectorMB",L"DisableSharpening",1,ini)!=0;
         dlss_shutter_scale=readFloat(L"DLSSShutterScale",65,0,100);
+        mb_quality=readFloat(L"MotionBlurQuality",0,0,1)>=.5f?1:0;
         shutter=readFloat(L"ShutterSpeed",50,0,100);scale_x=readFloat(L"VelocityScaleX",1,-4,4);
         scale_y=readFloat(L"VelocityScaleY",1,-4,4);max_travel=readFloat(L"MaxTravel1080p",24,1,96);
         rockport=GetPrivateProfileIntW(L"VectorMB",L"RockportEnabled",0,ini)!=0;
