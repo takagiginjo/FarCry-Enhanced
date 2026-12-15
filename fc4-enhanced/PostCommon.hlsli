@@ -1,7 +1,7 @@
 // Shared SDR post reconstruction controls. No history writes or HUD processing.
 float3 KyratPost(Texture2D<float4> col, Texture2D<float2> mv, Texture2D<float> dep,
                  SamplerState samp, float2 uv, float2 dims, float2 mvscale,
-                 float4 p, float4 g, float3 base) {
+                 float4 p, float4 g, float3 base, float quality) {
     float3 c=base;
     // Use the same lens transformation for all samples, rather than adding an
     // unblurred red/blue difference on top of the integrated motion result.
@@ -31,8 +31,9 @@ float3 KyratPost(Texture2D<float4> col, Texture2D<float2> mv, Texture2D<float> d
                 float speed=length(centerV);
                 if(pixels>.35) {
                     float3 sum=0;float total=0;
-                    [loop] for(int i=0;i<32;++i) {
-                        float2 q=uv+v*((i+.5)/32-.5);
+                    int samples=quality>=.5?24:16;
+                    [loop] for(int i=0;i<samples;++i) {
+                        float2 q=uv+v*((i+.5)/float(samples)-.5);
                         if(any(q<0)||any(q>1))continue;
                         int2 j=clamp(int2(q*float2(w,h)),0,hi);
                         float z=dep.Load(int3(j,0));

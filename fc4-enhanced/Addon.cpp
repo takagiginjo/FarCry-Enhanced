@@ -87,7 +87,7 @@ bool sizeeq(const D3D11_TEXTURE2D_DESC& a,const D3D11_TEXTURE2D_DESC& b){return 
 bool bgra(DXGI_FORMAT f){return f==DXGI_FORMAT_B8G8R8A8_TYPELESS||f==DXGI_FORMAT_B8G8R8A8_UNORM||f==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;}
 bool prepare(ID3D11Device* d){
  if(!st.post&&FAILED(d->CreatePixelShader(g_KyratNative,sizeof(g_KyratNative),nullptr,&st.post)))return false;
- if(!st.cb){D3D11_BUFFER_DESC b{};b.ByteWidth=32;b.Usage=D3D11_USAGE_DEFAULT;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;if(FAILED(d->CreateBuffer(&b,nullptr,&st.cb)))return false;}
+ if(!st.cb){D3D11_BUFFER_DESC b{};b.ByteWidth=48;b.Usage=D3D11_USAGE_DEFAULT;b.BindFlags=D3D11_BIND_CONSTANT_BUFFER;if(FAILED(d->CreateBuffer(&b,nullptr,&st.cb)))return false;}
  if(!st.sampler){D3D11_SAMPLER_DESC s{};s.Filter=D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;s.ComparisonFunc=D3D11_COMPARISON_NEVER;s.MaxLOD=D3D11_FLOAT32_MAX;if(FAILED(d->CreateSamplerState(&s,&st.sampler)))return false;}
  return true;
 }
@@ -145,7 +145,7 @@ bool process(command_list* cl,UINT n,UINT instances,UINT first,INT base,UINT fi,
  }
  if(!sizeeq(td,d0))return false;
  D3D11_TEXTURE2D_DESC md{},dd{};bool vectors=tex(st.motion.Get(),md)&&tex(st.depth.Get(),dd)&&sizeeq(md,dd)&&sizeeq(md,td);
- float p[8]{};kyrat_params(p,p+4,vectors,false);
+ float p[12]{};kyrat_params(p,p+4,vectors,false);p[8]=float(kyrat.mb_quality);
  if(p[0]==0&&p[3]==0&&p[4]==0&&p[5]==1&&p[6]==0&&p[7]==0)return false;
  ComPtr<ID3D11Device> dev;c->GetDevice(&dev);if(!prepare(dev.Get()))return false;
  ComPtr<ID3D11Buffer> old;ComPtr<ID3D11DeviceContext1> c1;UINT offset=0,length=0;if(FAILED(c->QueryInterface(IID_PPV_ARGS(&c1))))return false;
@@ -173,7 +173,7 @@ void destroy_sc(swapchain* sc,bool){std::lock_guard lock(mu);if(sc->get_device()
 int get(const char* name,int def,int lo,int hi){return std::clamp(settings_read(name,def),lo,hi);}
 void overlay(effect_runtime*){
  if(!imgui_function_table_instance())return;std::lock_guard lock(mu);
- ImGui::TextUnformatted("Far Cry 4 Enhanced v0.1.2 | motion / SR correction");
+ ImGui::TextUnformatted("Far Cry 4 Enhanced v0.1.3 | Motion Blur Quality");
  ImGui::Text("Frames %llu | Native post %llu | Motion resolve %llu",st.frames,st.posts,st.resolves);
  ImGui::Text("Upscaler status %d (0 waiting, 1 running, 2 failed)",int(upscaler_status()));
  int m=int(settings.mode);if(!diag&&ImGui::Combo("Reconstruction",&m,"Native\0DLAA\0DLSS\0")){
@@ -183,6 +183,7 @@ void overlay(effect_runtime*){
  if(ImGui::SliderInt("DLSS sharpening",&settings.sharpness,0,10))settings_save("sharpness",settings.sharpness);
  auto slider=[](const char* l,const char* key,int& v,int lo,int hi){if(ImGui::SliderInt(l,&v,lo,hi,"%d%%"))settings_save(key,v);};
  bool mb=kyrat.motion!=0;if(ImGui::Checkbox("Vector Motion Blur",&mb)){kyrat.motion=mb;settings_save("motion",mb);}
+ if(ImGui::SliderInt("Motion Blur Quality",&kyrat.mb_quality,0,1,kyrat.mb_quality?"Quality (24 samples)":"Performance (16 samples)"))settings_save("MotionBlurQuality",kyrat.mb_quality);
  slider("Shutter speed","shutter",kyrat.shutter,0,100);slider("Max travel (1080p px)","travel",kyrat.travel,8,192);
  slider("Depth rejection","rejection",kyrat.rejection,0,100);slider("DLSS shutter scale","sr_scale",kyrat.sr_scale,0,100);
  slider("Chromatic aberration","ca",kyrat.ca,0,100);slider("Rockport intensity","rockport",kyrat.rockport,0,100);
@@ -198,8 +199,8 @@ BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
   char folder[MAX_PATH]{};GetModuleFileNameA(m,folder,MAX_PATH);auto slash=strrchr(folder,'\\');if(!slash){reshade::unregister_addon(m);return FALSE;}slash[1]=0;
   log_open(folder);settings_load(folder);CrashGuard cg("starting");if(cg.crashed_last_time()){settings.mode=Mode::Off;settings_save("enabled",0);}
   diag=get("rtss_diagnostic",0,0,2);if(diag)settings.mode=Mode::Off;
-  kyrat.motion=get("motion",1,0,1);kyrat.shutter=get("shutter",50,0,100);kyrat.travel=get("travel",96,8,192);kyrat.rejection=get("rejection",75,0,100);kyrat.ca=get("ca",0,0,100);kyrat.rockport=get("rockport",0,0,100);kyrat.saturation=get("saturation",100,0,150);kyrat.contrast=get("contrast",0,-100,100);kyrat.temperature=get("temperature",0,-100,100);kyrat.sr_scale=get("sr_scale",65,0,100);
-  log_line("Kyrat Enhanced 0.1.2 API20; rtss_diagnostic=%u; no Present vtable hook or frame generation",diag);
+  kyrat.mb_quality=get("MotionBlurQuality",0,0,1);kyrat.motion=get("motion",1,0,1);kyrat.shutter=get("shutter",50,0,100);kyrat.travel=get("travel",96,8,192);kyrat.rejection=get("rejection",75,0,100);kyrat.ca=get("ca",0,0,100);kyrat.rockport=get("rockport",0,0,100);kyrat.saturation=get("saturation",100,0,150);kyrat.contrast=get("contrast",0,-100,100);kyrat.temperature=get("temperature",0,-100,100);kyrat.sr_scale=get("sr_scale",65,0,100);
+  log_line("Kyrat Enhanced 0.1.3 API20; rtss_diagnostic=%u; no Present vtable hook or frame generation",diag);
   if(diag==1)return TRUE;
   reshade::register_event<reshade::addon_event::init_pipeline>(init_pipe);reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipe);
   reshade::register_event<reshade::addon_event::destroy_command_list>(destroy_list);reshade::register_event<reshade::addon_event::bind_pipeline>(bind_pipe);

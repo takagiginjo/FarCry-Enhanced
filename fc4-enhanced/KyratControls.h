@@ -1,5 +1,6 @@
 #pragma once
 struct KyratControls {
+ int mb_quality=0;
  int motion=1,shutter=50,travel=96,rejection=75,ca=0,rockport=0,saturation=100,contrast=0,temperature=0,sr_scale=65;
 };
 extern KyratControls kyrat;
