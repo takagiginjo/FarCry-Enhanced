@@ -35,8 +35,9 @@ float4 main(float4 pos:SV_Position,float2 uv:uv_color,float3 ray:positionCS,floa
     len=length(travel);
     if(len<.25)return float4(center.rgb,0);
     float3 sum=0;float total=0;
-    [loop]for(int i=0;i<32;++i){
-       float t=(i+.5)/32.0-.5;
+    int samples=P.w>=.5?24:16;
+    [loop]for(int i=0;i<samples;++i){
+       float t=(i+.5)/float(samples)-.5;
        float2 q=uv+t*travel/size;
        if(any(q<0)||any(q>1))continue;
        float4 c=Scene.SampleLevel(SC,q,0);

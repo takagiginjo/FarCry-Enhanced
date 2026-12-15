@@ -1,4 +1,4 @@
-// Standalone Watch Dogs Enhanced v0.1.6, DX11 / ReShade API 20.
+// Standalone Watch Dogs Enhanced v0.1.7, DX11 / ReShade API 20.
 // Native pass identification from user DisruptShaderDumps. No NGX or game file changes.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -52,6 +52,7 @@ struct State{
 };
 std::unordered_map<ra::device*,State> states;
 bool enabled=true,grade=false;
+int mb_quality=0;
 float shutter=50,cap=96,mask=0,gradeStrength=65,saturation=100,contrast=0,temp=0,bloomIntensity=100,bloomSpread=100,bloomSoftness=0,caStrength=0;
 bool dirty=false;ULONGLONG edited=0;wchar_t ini[MAX_PATH]{};
 uint64_t ggen=0,gcomp=0,gbloom=0,gskip=0,ggrade=0;UINT gw=0,gh=0;
@@ -64,7 +65,7 @@ void writef(const wchar_t* k,float v){wchar_t b[64];swprintf_s(b,L"%.3f",v);Writ
 void save(){
  WritePrivateProfileStringW(L"Enhanced",L"Enabled",enabled?L"1":L"0",ini);
  WritePrivateProfileStringW(L"Enhanced",L"UrbanDecay",grade?L"1":L"0",ini);
- writef(L"ShutterSpeed",shutter);writef(L"MaxTravel",cap);writef(L"MaskRejection",mask);
+ writef(L"MotionBlurQuality",float(mb_quality));writef(L"ShutterSpeed",shutter);writef(L"MaxTravel",cap);writef(L"MaskRejection",mask);
  writef(L"GradeStrength",gradeStrength);writef(L"ColorSaturation",saturation);writef(L"ColorContrast",contrast);writef(L"ColorTemperature",temp);
  writef(L"BloomIntensity",bloomIntensity);writef(L"BloomSpread",bloomSpread);writef(L"BloomSoftness",bloomSoftness);writef(L"ChromaticAberration",caStrength);dirty=false;
 }
@@ -127,7 +128,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
  auto& s=it->second;auto b=s.bound.find(cl);if(b==s.bound.end())return false;
  uint32_t raw_hash=b->second,h=family(raw_hash);const bool wc=windy(raw_hash);
  if(h!=MOTION&&h!=COMPOSITE&&h!=BLOOM)return false;
- if(wc&&++s.wc_seen==1)log("[Disrupt Enhanced] Windy City shader family detected (v0.1.6)");
+ if(wc&&++s.wc_seen==1)log("[Disrupt Enhanced] Windy City shader family detected (v0.1.7)");
  if(h==MOTION){s.ready=false;s.half_id.Reset();s.source_id.Reset();if(!enabled||(rtss_mask&1))return false;}
  if(h==COMPOSITE&&(rtss_mask&2)){s.ready=false;return false;}
  if(h==BLOOM&&(rtss_mask&4))return false;
@@ -179,7 +180,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
   D3D11_SHADER_RESOURCE_VIEW_DESC lut{};sr[3]->GetDesc(&lut);if(lut.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE3D)return false;
   if(!prepare(s,dev.Get(),raw_hash))return false;
  }
- const float params[12]={shutter/100,cap*float(h==MOTION?d1.Height:td.Height)/1080,mask/100,0,
+ const float params[12]={shutter/100,cap*float(h==MOTION?d1.Height:td.Height)/1080,mask/100,float(mb_quality),
      grade?gradeStrength/100:0,saturation/100,contrast/100,temp/100,bloomIntensity/100,bloomSpread/100,bloomSoftness/100,caStrength/100};
  ctx->UpdateSubresource(s.settings.Get(),0,nullptr,params,0,0);ID3D11Buffer* cb=s.settings.Get();ctx->PSSetConstantBuffers(13,1,&cb);
  if(h==MOTION){
@@ -190,7 +191,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
   ctx->PSSetShader(wc?s.wc_motion.Get():s.motion.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
   ID3D11RenderTargetView* original=rt[0].Get();ctx->OMSetRenderTargets(1,&original,nullptr);ctx->RSSetViewports(1,&vp);
   s.half_id=target;s.source_id=r1;s.ready=true;s.wc_ready=wc;
-  if(++s.generated==1)log("[Disrupt Enhanced] First full-render-resolution 32-tap motion pass");
+  if(++s.generated==1)log("[Disrupt Enhanced] First full-render-resolution configurable motion pass");
  }else if(h==COMPOSITE){
   ID3D11ShaderResourceView* replacement=enhanced_composite?s.full_srv.Get():sr[0].Get();ctx->PSSetShaderResources(0,1,&replacement);
   ctx->PSSetShader(wc?s.wc_composite.Get():s.composite.Get(),nullptr,0);replay(ctx,count,first,base,indexed);
@@ -218,12 +219,13 @@ void present(reshade::api::effect_runtime* r){
 void overlay(reshade::api::effect_runtime*){
  if(!imgui_function_table_instance())return;
  std::lock_guard lock(mutex);bool changed=false;
- ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.6 | Atmosphere Lab");
+ ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.7 | Atmosphere Lab");
  ImGui::Text("Full blur: %llu | Composites: %llu",ggen,gcomp);
  ImGui::Text("Bloom: %llu | Skips: %llu | %ux%u",gbloom,gskip,gw,gh);
  ImGui::Text("Atmosphere passes: %llu",ggrade);
  changed|=ImGui::Checkbox("Vector Motion Blur",&enabled);
  changed|=ImGui::SliderFloat("Shutter speed",&shutter,0,100,"%.0f%%");
+ changed|=ImGui::SliderInt("Motion Blur Quality",&mb_quality,0,1,mb_quality?"Quality (24 samples)":"Performance (16 samples)");
  changed|=ImGui::SliderFloat("Maximum travel (1080p px)",&cap,8,192,"%.0f");
  changed|=ImGui::SliderFloat("Native mask rejection",&mask,0,100,"%.0f%%");
  ImGui::Separator();
@@ -252,6 +254,7 @@ BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
   rtss_mode=std::min(4u,GetPrivateProfileIntW(L"Enhanced",L"RTSSDiagnosticMode",0,ini));
   rtss_mask=GetPrivateProfileIntW(L"Enhanced",L"RTSSPassBypass",0,ini)&7u;
   enabled=GetPrivateProfileIntW(L"Enhanced",L"Enabled",1,ini)!=0;grade=GetPrivateProfileIntW(L"Enhanced",L"UrbanDecay",0,ini)!=0;
+  mb_quality=readf(L"MotionBlurQuality",0,0,1)>=.5f?1:0;
   shutter=readf(L"ShutterSpeed",50,0,100);cap=readf(L"MaxTravel",96,8,192);mask=readf(L"MaskRejection",0,0,100);
   gradeStrength=readf(L"GradeStrength",65,0,100);saturation=readf(L"ColorSaturation",100,0,150);contrast=readf(L"ColorContrast",0,-100,100);temp=readf(L"ColorTemperature",0,-100,100);
   bloomIntensity=readf(L"BloomIntensity",100,0,300);bloomSpread=readf(L"BloomSpread",100,100,250);bloomSoftness=readf(L"BloomSoftness",0,0,100);caStrength=readf(L"ChromaticAberration",0,0,100);
