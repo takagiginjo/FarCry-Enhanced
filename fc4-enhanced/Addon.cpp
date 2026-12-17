@@ -183,7 +183,7 @@ void overlay(effect_runtime*){
  if(ImGui::SliderInt("DLSS sharpening",&settings.sharpness,0,10))settings_save("sharpness",settings.sharpness);
  auto slider=[](const char* l,const char* key,int& v,int lo,int hi){if(ImGui::SliderInt(l,&v,lo,hi,"%d%%"))settings_save(key,v);};
  bool mb=kyrat.motion!=0;if(ImGui::Checkbox("Vector Motion Blur",&mb)){kyrat.motion=mb;settings_save("motion",mb);}
- if(ImGui::SliderInt("Motion Blur Quality",&kyrat.mb_quality,0,1,kyrat.mb_quality?"Quality (24 samples)":"Performance (16 samples)"))settings_save("MotionBlurQuality",kyrat.mb_quality);
+ if(ImGui::SliderInt("Motion Blur Quality",&kyrat.mb_quality,0,1,kyrat.mb_quality?"Quality (16 samples)":"Performance (8 samples)"))settings_save("MotionBlurQuality",kyrat.mb_quality);
  slider("Shutter speed","shutter",kyrat.shutter,0,100);slider("Max travel (1080p px)","travel",kyrat.travel,8,192);
  slider("Depth rejection","rejection",kyrat.rejection,0,100);slider("DLSS shutter scale","sr_scale",kyrat.sr_scale,0,100);
  slider("Chromatic aberration","ca",kyrat.ca,0,100);slider("Rockport intensity","rockport",kyrat.rockport,0,100);
