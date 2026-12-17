@@ -854,7 +854,7 @@ void overlay(ra::effect_runtime*) {
         ImGui::TextUnformatted("0% original blur; blends moving neighbours at sharp depth boundaries.");
         changed|=ImGui::SliderFloat("Maximum travel at 1080p",&mt,1,96,"%.0f px");
         changed|=ImGui::Checkbox("Bypass sharpening when effects are off",&ns);
-        changed|=ImGui::SliderInt("Motion Blur Quality",&quality,0,1,quality?"Quality (24 samples)":"Performance (16 samples)");
+        changed|=ImGui::SliderInt("Motion Blur Quality",&quality,0,1,quality?"Quality (16 samples)":"Performance (8 samples)");
         changed|=ImGui::SliderFloat("Weapon protection (Kyrat)",&wp,0,100,"%.0f%%");
         ImGui::TextUnformatted("Near-geometry boundary guard; 0% disables weapon protection.");
         changed|=ImGui::Checkbox("Experimental full-resolution native motion",&nm);
