@@ -31,7 +31,7 @@ float3 KyratPost(Texture2D<float4> col, Texture2D<float2> mv, Texture2D<float> d
                 float speed=length(centerV);
                 if(pixels>.35) {
                     float3 sum=0;float total=0;
-                    int samples=quality>=.5?24:16;
+                    int samples=quality>=.5?16:8;
                     [loop] for(int i=0;i<samples;++i) {
                         float2 q=uv+v*((i+.5)/float(samples)-.5);
                         if(any(q<0)||any(q>1))continue;
