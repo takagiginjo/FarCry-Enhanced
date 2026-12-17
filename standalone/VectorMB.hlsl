@@ -188,10 +188,10 @@ float4 Blur(float4 pos){
         float ny=abs(planeAt(uv-float2(0,px.y),ds,plane)-plane+grad.y)/scale;
         edge=smoothstep(.025,.15,max(max(ex,ey),max(nx,ny)));
     }
-    // 16 or 24 evenly spaced midpoint samples over a continuous shutter interval.
+    // 8 or 16 evenly spaced midpoint samples over a continuous shutter interval.
     // Do not terminate a side because one sample crosses a different surface.
     float3 sum=0;float total=0,possible=0;
-    int samples=Quality.x>=.5?24:16;
+    int samples=Quality.x>=.5?16:8;
     [loop]for(int i=0;i<samples;++i){
         float t=(i+.5)/float(samples)-.5;
         float2 q=uv+travel*t/Params.xy;
