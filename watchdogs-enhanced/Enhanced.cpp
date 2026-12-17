@@ -225,7 +225,7 @@ void overlay(reshade::api::effect_runtime*){
  ImGui::Text("Atmosphere passes: %llu",ggrade);
  changed|=ImGui::Checkbox("Vector Motion Blur",&enabled);
  changed|=ImGui::SliderFloat("Shutter speed",&shutter,0,100,"%.0f%%");
- changed|=ImGui::SliderInt("Motion Blur Quality",&mb_quality,0,1,mb_quality?"Quality (24 samples)":"Performance (16 samples)");
+ changed|=ImGui::SliderInt("Motion Blur Quality",&mb_quality,0,1,mb_quality?"Quality (16 samples)":"Performance (8 samples)");
  changed|=ImGui::SliderFloat("Maximum travel (1080p px)",&cap,8,192,"%.0f");
  changed|=ImGui::SliderFloat("Native mask rejection",&mask,0,100,"%.0f%%");
  ImGui::Separator();
