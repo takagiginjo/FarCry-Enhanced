@@ -35,7 +35,7 @@ float4 main(float3 ray:TEXCOORD0,float3 clip:TEXCOORD1,float2 uv:TEXCOORD2,float
     len=length(travel);
     if(len<.25)return float4(center.rgb,0);
     float3 sum=0;float total=0;
-    int samples=P.w>=.5?24:16;
+    int samples=P.w>=.5?16:8;
     [loop]for(int i=0;i<samples;++i){
        float t=(i+.5)/float(samples)-.5;
        float2 q=uv+t*travel/size;
