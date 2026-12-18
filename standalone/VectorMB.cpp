@@ -132,6 +132,7 @@ float shutter=50,scale_x=1,scale_y=1,max_travel=24;
 int mb_quality=0;
 float dlss_shutter_scale=65;
 bool rockport=false;
+bool legacy_guards=true;
 float rockport_strength=65;
 float saturation=73,contrast=30,temperature=-100,darkness=0;
 float depth_reject=100,velocity_reject=100,color_reject=100,edge_protect=100,weapon_protect=100;
@@ -150,6 +151,7 @@ void saveFloat(const wchar_t* name,float value) {
 }
 void save() {
     WritePrivateProfileStringW(L"VectorMB",L"Enabled",enabled?L"1":L"0",ini);
+    WritePrivateProfileStringW(L"VectorMB",L"LegacyGuards",legacy_guards?L"1":L"0",ini);
     WritePrivateProfileStringW(L"VectorMB",L"DisableSharpening",no_sharpen?L"1":L"0",ini);
     WritePrivateProfileStringW(L"VectorMB",L"RockportEnabled",rockport?L"1":L"0",ini);
     saveFloat(L"MotionBlurQuality",float(mb_quality));saveFloat(L"ShutterSpeed",shutter);saveFloat(L"DLSSShutterScale",dlss_shutter_scale);saveFloat(L"VelocityScaleX",scale_x);
@@ -586,7 +588,7 @@ bool post_upscale(State& s,ID3D11DeviceContext* ctx,uint32_t next_hash){
     float cb[24]={float(td.Width),float(td.Height),(shutter/100)*(dlss_shutter_scale/100),diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
         scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
         saturation/100,contrast/100,temperature/100,darkness/100,
-        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,weapon_protect/100.f,float(mb_quality),0,0,0};
+        legacy_guards?depth_reject/100:0.f,legacy_guards?velocity_reject/100:0.f,legacy_guards?color_reject/100:0.f,legacy_guards?edge_protect/100:0.f,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,legacy_guards?weapon_protect/100.f:0.f,float(mb_quality),legacy_guards?1.f:0.f,0,0};
     if(post_manual_state){
         // Avoid wholesale context state resets, which may desynchronise other hooks.
         // Do not touch unrelated CS resources, samplers, vertex buffers or UAVs.
@@ -747,7 +749,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
     float cb[24]={float(td.Width),float(td.Height),shutter/100,diagnostic?float(diagnostic+1):(enabled?1.f:0.f),
         scale_x,scale_y,max_travel,rockport?rockport_strength/100.f:0.f,
         saturation/100,contrast/100,temperature/100,darkness/100,
-        depth_reject/100,velocity_reject/100,color_reject/100,edge_protect/100,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,weapon_protect/100.f,float(mb_quality),0,0,0};
+        legacy_guards?depth_reject/100:0.f,legacy_guards?velocity_reject/100:0.f,legacy_guards?color_reject/100:0.f,legacy_guards?edge_protect/100:0.f,use_full?1.f:0.f,edge_blur/100.f,ca_strength/100.f,legacy_guards?weapon_protect/100.f:0.f,float(mb_quality),legacy_guards?1.f:0.f,0,0};
     ID3D11ShaderResourceView* lens_source=prefilter_ca(s,ctx,dev.Get(),t0.Get(),cb,td.Width,td.Height);
     ctx->UpdateSubresource(s.cb.Get(),0,nullptr,cb,0,0);
     ID3D11Buffer* buffer=s.cb.Get();
@@ -830,25 +832,27 @@ void overlay(ra::effect_runtime*) {
     if(!imgui_function_table_instance())return;
     static bool first=true;
     if(first){first=false;log("[FarCry GUI] Settings callback entered");}
-    bool en,ns,rp,pending,nm,full_live,up; int mode,quality;
+    bool en,ns,rp,pending,nm,full_live,up,guards; int mode,quality;
     float bi,br,ai,gr,eb,bs,ca,gsf;int am,gq;uint64_t full_frames,bloom_passes,ao_passes,post_passes,gtao_passes,gtao_skips;
     size_t cache_count,cache_size,dump_count,dump_missing;
     float sh,ds,mt,rs,sa,co,te,da,dr,vr,cr,ep,sx,sy,wp;
     GuiStats stats;
     {
         std::lock_guard lock(mutex);
-        en=enabled;ns=no_sharpen;rp=rockport;mode=diagnostic;quality=mb_quality;
+        en=enabled;ns=no_sharpen;rp=rockport;guards=legacy_guards;mode=diagnostic;quality=mb_quality;
         nm=native_motion;bi=bloom_intensity;br=bloom_radius;bs=bloom_softness;ca=ca_strength;ai=ao_intensity;gr=gtao_radius;gsf=gtao_softness;eb=edge_blur;am=ao_mode;gq=gtao_quality;gtao_passes=gui_gtao_count;gtao_skips=gui_gtao_skip;ao_passes=gui_ao_count;up=upscale_route;post_passes=gui_post_count;full_live=gui_full_ready;full_frames=gui_full_count;bloom_passes=gui_bloom_count;
         sh=shutter;ds=dlss_shutter_scale;mt=max_travel;rs=rockport_strength;sa=saturation;co=contrast;te=temperature;da=darkness;
         dr=depth_reject;vr=velocity_reject;cr=color_reject;ep=edge_protect;sx=scale_x;sy=scale_y;wp=weapon_protect;
         stats=gui_stats;pending=trace_requested;
         cache_count=shader_cache.size();cache_size=cached_bytes;dump_count=last_dump_count;dump_missing=last_dump_missing;
     }
-    ImGui::TextUnformatted("FarCry Enhanced | Dunia Lab v0.5.8 Motion Blur Quality");
+    ImGui::TextUnformatted("FarCry Enhanced | Adaptive VMB2 experimental");
     ImGui::TextUnformatted("Native TAA / SDR | experimental reduced-scale pre-HUD route");
     bool changed=false,diag_changed=false,request=false,request_all=false,save_now=false;
     if(ImGui::CollapsingHeader("Vector Motion Blur",ImGuiTreeNodeFlags_DefaultOpen)) {
         changed|=ImGui::Checkbox("Enable Vector Motion Blur",&en);
+        changed|=ImGui::Checkbox("Legacy weapon and rejection guards",&guards);
+        ImGui::TextUnformatted("Off: adaptive VMB2 stays active; legacy guard sliders bypassed.");
         changed|=ImGui::SliderFloat("Shutter Speed",&sh,0,100,"%.0f%%");
         changed|=ImGui::SliderFloat("Motion edge blending (experimental)",&eb,0,100,"%.0f%%");
         ImGui::TextUnformatted("0% original blur; blends moving neighbours at sharp depth boundaries.");
@@ -941,7 +945,7 @@ void overlay(ra::effect_runtime*) {
     {
         std::lock_guard lock(mutex);
         if(changed){
-            enabled=en;no_sharpen=ns;rockport=rp;shutter=sh;mb_quality=quality;dlss_shutter_scale=ds;max_travel=mt;
+            enabled=en;no_sharpen=ns;rockport=rp;legacy_guards=guards;shutter=sh;mb_quality=quality;dlss_shutter_scale=ds;max_travel=mt;
             native_motion=nm;bloom_intensity=bi;bloom_radius=br;bloom_softness=bs;ca_strength=ca;ao_intensity=ai;upscale_route=up;
             ao_mode=am;gtao_quality=gq;gtao_radius=gr;gtao_softness=gsf;edge_blur=eb;
             rockport_strength=rs;saturation=sa;contrast=co;temperature=te;darkness=da;
@@ -974,6 +978,7 @@ BOOL APIENTRY DllMain(HMODULE module,DWORD reason,LPVOID) {
         enabled=GetPrivateProfileIntW(L"VectorMB",L"Enabled",1,ini)!=0;
         no_sharpen=GetPrivateProfileIntW(L"VectorMB",L"DisableSharpening",1,ini)!=0;
         dlss_shutter_scale=readFloat(L"DLSSShutterScale",65,0,100);
+        legacy_guards=GetPrivateProfileIntW(L"VectorMB",L"LegacyGuards",1,ini)!=0;
         mb_quality=readFloat(L"MotionBlurQuality",0,0,1)>=.5f?1:0;
         shutter=readFloat(L"ShutterSpeed",50,0,100);scale_x=readFloat(L"VelocityScaleX",1,-4,4);
         scale_y=readFloat(L"VelocityScaleY",1,-4,4);max_travel=readFloat(L"MaxTravel1080p",24,1,96);

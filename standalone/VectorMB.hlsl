@@ -36,6 +36,7 @@ float2 depthSlope(float2 uv,uint2 ds,float z){
                   slope(z-planeAt(uv-float2(0,px.y),ds,z),planeAt(uv+float2(0,px.y),ds,z)-z,scale));
 }
 float depthConfidence(float2 uv,uint2 ds,float z,float2 grad,float2 delta,float edge){
+    if(Quality.y<0.5)return 1;
     float d=depthAt(uv,ds);
     if(!validDepth(d))return 0;
     float q=planeDepth(d);
@@ -197,12 +198,15 @@ float4 Blur(float4 pos){
         float2 q=uv+travel*t/Params.xy;
         if(any(q<=0)||any(q>=1))continue;
         // Mild tent exposure, not a heavily center-weighted smear.
-        float kernel=1-.35*abs(t)*2;
+        float kernel=1-.45*abs(t)*2;
         possible+=kernel;
         float d=depthConfidence(q,ds,plane,grad,(q-uv)*float2(ds),edge);
         float2 qv=velocity(q,ms);
         float m=motionConfidence(qv,v);
-        float weight=d*m;
+        float velocityGap=length(qv-v);
+        float adaptiveTolerance=(Params.y/1080.0)*(1.5+0.20*max(length(v),length(qv))/max(Params.y/1080.0,0.001));
+        float adaptive=all(isfinite(qv))?1.0-smoothstep(adaptiveTolerance,3.0*adaptiveTolerance,velocityGap):0.0;
+        float weight=d*m*adaptive;
         [branch] if(Native.w>0)weight*=weaponConfidence(rawCenter,rawDepthAt(q,ds),v,qv);
         if(weight<.001)continue;
         float3 tap=filteredScene(q,ss,ds,plane,grad,uv,edge,center.rgb,ms,v,rawCenter);
