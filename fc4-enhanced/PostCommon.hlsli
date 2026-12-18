@@ -33,7 +33,8 @@ float3 KyratPost(Texture2D<float4> col, Texture2D<float2> mv, Texture2D<float> d
                     float3 sum=0;float total=0;
                     int samples=quality>=.5?16:8;
                     [loop] for(int i=0;i<samples;++i) {
-                        float2 q=uv+v*((i+.5)/float(samples)-.5);
+                        float t=(i+.5)/float(samples)-.5;
+                        float2 q=uv+v*t;
                         if(any(q<0)||any(q>1))continue;
                         int2 j=clamp(int2(q*float2(w,h)),0,hi);
                         float z=dep.Load(int3(j,0));
@@ -44,10 +45,14 @@ float3 KyratPost(Texture2D<float4> col, Texture2D<float2> mv, Texture2D<float> d
                         float mismatch=length(other-centerV);
                         // Continuous vector agreement; allow small variations within the same surface.
                         float disagreement=smoothstep(1.5+.22*speed,4+.65*speed,mismatch);
-                        weight*=1-.85*disagreement;
-                        if(nearWeapon!=(z>.111))weight*=1-smoothstep(.015,.08,dz);
-                        // Extra silhouette protection only at near-geometry discontinuities.
-                        if(nearWeapon||z>.111)weight*=1-smoothstep(.08,.30,dz)*disagreement;
+                        float tolerance=1.5+0.20*max(speed,length(other));
+                        weight*=1.0-smoothstep(tolerance,3.0*tolerance,mismatch);
+                        weight*=1.0-0.9*abs(t);
+                        if(p.z>=0){
+                            weight*=1-.85*disagreement;
+                            if(nearWeapon!=(z>.111))weight*=1-smoothstep(.015,.08,dz);
+                            if(nearWeapon||z>.111)weight*=1-smoothstep(.08,.30,dz)*disagreement;
+                        }
                         float3 sampleColor=col.SampleLevel(samp,q,0).rgb;
                         [branch] if(p.w>0) {
                             sampleColor.r=col.SampleLevel(samp,saturate(q+shift),0).r;

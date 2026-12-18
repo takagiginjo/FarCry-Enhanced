@@ -1,7 +1,7 @@
 name: Build Far Cry 4 Enhanced
 on:
   push:
-    branches: [fc4-probe]
+    branches: [fc4-probe, experiment/fc4-adaptive-vmb2]
     paths: ['fc4-enhanced/**', '.github/workflows/build-fc4-enhanced.yml']
   workflow_dispatch:
 permissions:
@@ -67,9 +67,9 @@ jobs:
           Copy-Item fc4-enhanced/README.md stage/
           Copy-Item upstream/LICENSE stage/LICENSE-Upstream.txt
           Copy-Item LICENSE.md stage/LICENSE-Enhanced.md
-          Compress-Archive -Path stage/* -DestinationPath FarCry4-Enhanced-v0.1.3-quality.zip
+          Compress-Archive -Path stage/* -DestinationPath FarCry4-Enhanced-VMB2-experimental.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: FarCry4-Enhanced-v0.1.3-quality
-          path: FarCry4-Enhanced-v0.1.3-quality.zip
+          name: FarCry4-Enhanced-VMB2-experimental
+          path: FarCry4-Enhanced-VMB2-experimental.zip
           if-no-files-found: error

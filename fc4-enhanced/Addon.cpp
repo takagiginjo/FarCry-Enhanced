@@ -173,7 +173,7 @@ void destroy_sc(swapchain* sc,bool){std::lock_guard lock(mu);if(sc->get_device()
 int get(const char* name,int def,int lo,int hi){return std::clamp(settings_read(name,def),lo,hi);}
 void overlay(effect_runtime*){
  if(!imgui_function_table_instance())return;std::lock_guard lock(mu);
- ImGui::TextUnformatted("Far Cry 4 Enhanced v0.1.3 | Motion Blur Quality");
+ ImGui::TextUnformatted("Far Cry 4 Enhanced | Adaptive VMB2 experimental");
  ImGui::Text("Frames %llu | Native post %llu | Motion resolve %llu",st.frames,st.posts,st.resolves);
  ImGui::Text("Upscaler status %d (0 waiting, 1 running, 2 failed)",int(upscaler_status()));
  int m=int(settings.mode);if(!diag&&ImGui::Combo("Reconstruction",&m,"Native\0DLAA\0DLSS\0")){
@@ -182,6 +182,7 @@ void overlay(effect_runtime*){
  if(ImGui::Combo("DLSS quality",&settings.quality,"Quality\0Balanced\0Performance\0Ultra Performance\0"))settings_save("quality",settings.quality);
  if(ImGui::SliderInt("DLSS sharpening",&settings.sharpness,0,10))settings_save("sharpness",settings.sharpness);
  auto slider=[](const char* l,const char* key,int& v,int lo,int hi){if(ImGui::SliderInt(l,&v,lo,hi,"%d%%"))settings_save(key,v);};
+ bool guards=kyrat.legacy_guards!=0;if(ImGui::Checkbox("Legacy weapon / rejection guards",&guards)){kyrat.legacy_guards=guards;settings_save("legacy_guards",guards);}
  bool mb=kyrat.motion!=0;if(ImGui::Checkbox("Vector Motion Blur",&mb)){kyrat.motion=mb;settings_save("motion",mb);}
  if(ImGui::SliderInt("Motion Blur Quality",&kyrat.mb_quality,0,1,kyrat.mb_quality?"Quality (16 samples)":"Performance (8 samples)"))settings_save("MotionBlurQuality",kyrat.mb_quality);
  slider("Shutter speed","shutter",kyrat.shutter,0,100);slider("Max travel (1080p px)","travel",kyrat.travel,8,192);
@@ -199,7 +200,7 @@ BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
   char folder[MAX_PATH]{};GetModuleFileNameA(m,folder,MAX_PATH);auto slash=strrchr(folder,'\\');if(!slash){reshade::unregister_addon(m);return FALSE;}slash[1]=0;
   log_open(folder);settings_load(folder);CrashGuard cg("starting");if(cg.crashed_last_time()){settings.mode=Mode::Off;settings_save("enabled",0);}
   diag=get("rtss_diagnostic",0,0,2);if(diag)settings.mode=Mode::Off;
-  kyrat.mb_quality=get("MotionBlurQuality",0,0,1);kyrat.motion=get("motion",1,0,1);kyrat.shutter=get("shutter",50,0,100);kyrat.travel=get("travel",96,8,192);kyrat.rejection=get("rejection",75,0,100);kyrat.ca=get("ca",0,0,100);kyrat.rockport=get("rockport",0,0,100);kyrat.saturation=get("saturation",100,0,150);kyrat.contrast=get("contrast",0,-100,100);kyrat.temperature=get("temperature",0,-100,100);kyrat.sr_scale=get("sr_scale",65,0,100);
+  kyrat.legacy_guards=get("legacy_guards",1,0,1);kyrat.mb_quality=get("MotionBlurQuality",0,0,1);kyrat.motion=get("motion",1,0,1);kyrat.shutter=get("shutter",50,0,100);kyrat.travel=get("travel",96,8,192);kyrat.rejection=get("rejection",75,0,100);kyrat.ca=get("ca",0,0,100);kyrat.rockport=get("rockport",0,0,100);kyrat.saturation=get("saturation",100,0,150);kyrat.contrast=get("contrast",0,-100,100);kyrat.temperature=get("temperature",0,-100,100);kyrat.sr_scale=get("sr_scale",65,0,100);
   log_line("Kyrat Enhanced 0.1.3 API20; rtss_diagnostic=%u; no Present vtable hook or frame generation",diag);
   if(diag==1)return TRUE;
   reshade::register_event<reshade::addon_event::init_pipeline>(init_pipe);reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipe);
