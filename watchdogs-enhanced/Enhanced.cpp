@@ -129,15 +129,18 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
  auto& s=it->second;auto b=s.bound.find(cl);if(b==s.bound.end())return false;
  uint32_t raw_hash=b->second,h=family(raw_hash);const bool wc=windy(raw_hash);
  if(h!=MOTION&&h!=COMPOSITE&&h!=BLOOM)return false;
- if(wc&&++s.wc_seen==1)log("[Disrupt Enhanced] Windy City shader family detected (v0.1.7)");
+ if(wc&&++s.wc_seen==1)log("[Disrupt Enhanced] Windy City shader family detected (VMB2 diagnostic)");
+ static bool seenMotion=false,seenComposite=false,seenBloom=false;
+ bool* seen=h==MOTION?&seenMotion:(h==COMPOSITE?&seenComposite:&seenBloom);
+ if(!*seen){*seen=true;char msg[180];sprintf_s(msg,"[VMB2 diagnostic] recognized PS=%08X family=%s context=%p",raw_hash,h==MOTION?"motion":h==COMPOSITE?"composite":"bloom",cl->get_native());log(msg);}
  if(h==MOTION){s.ready=false;s.half_id.Reset();s.source_id.Reset();if(!enabled||(rtss_mask&1))return false;}
  if(h==COMPOSITE&&(rtss_mask&2)){s.ready=false;return false;}
  if(h==BLOOM&&(rtss_mask&4))return false;
- if(h==COMPOSITE&&(!enabled||!s.ready))return false;
+ if(h==COMPOSITE&&(!enabled||!s.ready)){static bool logged=false;if(!logged){logged=true;log("[VMB2 diagnostic] composite skipped: blur disabled or matching motion pass not ready");}return false;}
  const bool grading=(grade&&gradeStrength>0)||saturation!=100||contrast!=0||temp!=0;
  if(h==BLOOM&&bloomIntensity==100&&bloomSpread==100&&bloomSoftness==0&&caStrength==0&&!grading)return false;
  auto* ctx=reinterpret_cast<ID3D11DeviceContext*>(cl->get_native());
- if(!ctx||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
+ if(!ctx||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE){static bool logged=false;if(!logged){logged=true;char msg[140];sprintf_s(msg,"[VMB2 diagnostic] non-immediate or null context: type=%d",ctx?int(ctx->GetType()):-1);log(msg);}return false;}
  Guard guard;
  ComPtr<ID3D11PixelShader> ps;ID3D11ClassInstance* classes[256]{};UINT nc=256;
  ctx->PSGetShader(ps.GetAddressOf(),classes,&nc);for(UINT i=0;i<std::min(nc,256u);++i)if(classes[i])classes[i]->Release();
@@ -160,13 +163,13 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
  if(h==MOTION){
   if(!view(sr[2].Get(),r2,d2)||!sizeeq(d0,d1)||!sizeeq(d1,d2)||d0.Format!=DXGI_FORMAT_R24G8_TYPELESS||!bgra(d1.Format)||d2.Format!=DXGI_FORMAT_R16G16_FLOAT||
      td.Width*2!=d1.Width||td.Height*2!=d1.Height||!bgra(td.Format)||!cbsize(b0.Get(),256)||!cbsize(b1.Get(),688))return reject(s,raw_hash,9,"motion input dimensions, formats or constants");
-  if(rv.Format!=DXGI_FORMAT_B8G8R8A8_UNORM&&rv.Format!=DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)return false;
+  if(rv.Format!=DXGI_FORMAT_B8G8R8A8_UNORM&&rv.Format!=DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)return reject(s,raw_hash,10,"unsupported motion output RTV format");
   // Skip unusual raster/blend states; avoid incomplete private output.
   ComPtr<ID3D11RasterizerState> rs;ctx->RSGetState(rs.GetAddressOf());if(rs){D3D11_RASTERIZER_DESC rd{};rs->GetDesc(&rd);if(rd.ScissorEnable)return false;}
   ComPtr<ID3D11BlendState> blend;FLOAT bf[4]{};UINT sm=0;ctx->OMGetBlendState(blend.GetAddressOf(),bf,&sm);
   if(blend){D3D11_BLEND_DESC bd{};blend->GetDesc(&bd);if(bd.RenderTarget[0].BlendEnable||bd.RenderTarget[0].RenderTargetWriteMask!=D3D11_COLOR_WRITE_ENABLE_ALL)return false;}
   if(sm!=0xffffffffu)return false;
-  if(!prepare(s,dev.Get(),raw_hash)||!allocate(s,dev.Get(),d1.Width,d1.Height,rv.Format))return false;
+  if(!prepare(s,dev.Get(),raw_hash)||!allocate(s,dev.Get(),d1.Width,d1.Height,rv.Format))return reject(s,raw_hash,11,"shader creation or private target allocation failed");
  }else if(h==COMPOSITE){
   // Captures show both RGBA16F (format 10) and BGRA8 typeless (90) outputs.
   if(!sizeeq(td,d1)||d0.Width*2!=d1.Width||d0.Height*2!=d1.Height||!bgra(d0.Format)||!bgra(d1.Format)||!cbsize(b0.Get(),688)||
@@ -220,7 +223,7 @@ void present(reshade::api::effect_runtime* r){
 void overlay(reshade::api::effect_runtime*){
  if(!imgui_function_table_instance())return;
  std::lock_guard lock(mutex);bool changed=false;
- ImGui::TextUnformatted("Watch Dogs Enhanced | Adaptive VMB2 experimental");
+ ImGui::TextUnformatted("Watch Dogs Enhanced | VMB2 pass diagnostic");
  ImGui::Text("Full blur: %llu | Composites: %llu",ggen,gcomp);
  ImGui::Text("Bloom: %llu | Skips: %llu | %ux%u",gbloom,gskip,gw,gh);
  ImGui::Text("Atmosphere passes: %llu",ggrade);
