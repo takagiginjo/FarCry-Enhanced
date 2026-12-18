@@ -51,7 +51,7 @@ struct State{
  bool ready=false;
 };
 std::unordered_map<ra::device*,State> states;
-bool enabled=true,grade=false;
+bool enabled=true,grade=false,legacy_guards=true;
 int mb_quality=0;
 float shutter=50,cap=96,mask=0,gradeStrength=65,saturation=100,contrast=0,temp=0,bloomIntensity=100,bloomSpread=100,bloomSoftness=0,caStrength=0;
 bool dirty=false;ULONGLONG edited=0;wchar_t ini[MAX_PATH]{};
@@ -64,6 +64,7 @@ float readf(const wchar_t* k,float def,float lo,float hi){
 void writef(const wchar_t* k,float v){wchar_t b[64];swprintf_s(b,L"%.3f",v);WritePrivateProfileStringW(L"Enhanced",k,b,ini);}
 void save(){
  WritePrivateProfileStringW(L"Enhanced",L"Enabled",enabled?L"1":L"0",ini);
+ WritePrivateProfileStringW(L"Enhanced",L"LegacyGuards",legacy_guards?L"1":L"0",ini);
  WritePrivateProfileStringW(L"Enhanced",L"UrbanDecay",grade?L"1":L"0",ini);
  writef(L"MotionBlurQuality",float(mb_quality));writef(L"ShutterSpeed",shutter);writef(L"MaxTravel",cap);writef(L"MaskRejection",mask);
  writef(L"GradeStrength",gradeStrength);writef(L"ColorSaturation",saturation);writef(L"ColorContrast",contrast);writef(L"ColorTemperature",temp);
@@ -180,7 +181,7 @@ bool process(ra::command_list* cl,UINT count,UINT instances,UINT first,INT base,
   D3D11_SHADER_RESOURCE_VIEW_DESC lut{};sr[3]->GetDesc(&lut);if(lut.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE3D)return false;
   if(!prepare(s,dev.Get(),raw_hash))return false;
  }
- const float params[12]={shutter/100,cap*float(h==MOTION?d1.Height:td.Height)/1080,mask/100,float(mb_quality),
+ const float params[12]={shutter/100,cap*float(h==MOTION?d1.Height:td.Height)/1080,legacy_guards?mask/100:0.f,float(mb_quality),
      grade?gradeStrength/100:0,saturation/100,contrast/100,temp/100,bloomIntensity/100,bloomSpread/100,bloomSoftness/100,caStrength/100};
  ctx->UpdateSubresource(s.settings.Get(),0,nullptr,params,0,0);ID3D11Buffer* cb=s.settings.Get();ctx->PSSetConstantBuffers(13,1,&cb);
  if(h==MOTION){
@@ -219,11 +220,13 @@ void present(reshade::api::effect_runtime* r){
 void overlay(reshade::api::effect_runtime*){
  if(!imgui_function_table_instance())return;
  std::lock_guard lock(mutex);bool changed=false;
- ImGui::TextUnformatted("Watch Dogs Enhanced v0.1.7 | Atmosphere Lab");
+ ImGui::TextUnformatted("Watch Dogs Enhanced | Adaptive VMB2 experimental");
  ImGui::Text("Full blur: %llu | Composites: %llu",ggen,gcomp);
  ImGui::Text("Bloom: %llu | Skips: %llu | %ux%u",gbloom,gskip,gw,gh);
  ImGui::Text("Atmosphere passes: %llu",ggrade);
  changed|=ImGui::Checkbox("Vector Motion Blur",&enabled);
+ changed|=ImGui::Checkbox("Legacy native mask rejection",&legacy_guards);
+ ImGui::TextUnformatted("Off bypasses native mask; adaptive velocity weighting remains.");
  changed|=ImGui::SliderFloat("Shutter speed",&shutter,0,100,"%.0f%%");
  changed|=ImGui::SliderInt("Motion Blur Quality",&mb_quality,0,1,mb_quality?"Quality (16 samples)":"Performance (8 samples)");
  changed|=ImGui::SliderFloat("Maximum travel (1080p px)",&cap,8,192,"%.0f");
@@ -254,6 +257,7 @@ BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
   rtss_mode=std::min(4u,GetPrivateProfileIntW(L"Enhanced",L"RTSSDiagnosticMode",0,ini));
   rtss_mask=GetPrivateProfileIntW(L"Enhanced",L"RTSSPassBypass",0,ini)&7u;
   enabled=GetPrivateProfileIntW(L"Enhanced",L"Enabled",1,ini)!=0;grade=GetPrivateProfileIntW(L"Enhanced",L"UrbanDecay",0,ini)!=0;
+  legacy_guards=GetPrivateProfileIntW(L"Enhanced",L"LegacyGuards",1,ini)!=0;
   mb_quality=readf(L"MotionBlurQuality",0,0,1)>=.5f?1:0;
   shutter=readf(L"ShutterSpeed",50,0,100);cap=readf(L"MaxTravel",96,8,192);mask=readf(L"MaskRejection",0,0,100);
   gradeStrength=readf(L"GradeStrength",65,0,100);saturation=readf(L"ColorSaturation",100,0,150);contrast=readf(L"ColorContrast",0,-100,100);temp=readf(L"ColorTemperature",0,-100,100);

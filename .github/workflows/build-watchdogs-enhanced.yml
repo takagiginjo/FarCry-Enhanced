@@ -1,7 +1,7 @@
 name: Build Watch Dogs Enhanced
 on:
   push:
-    branches: [watchdogs-probe]
+    branches: [watchdogs-probe, experiment/wd1-adaptive-vmb2]
     paths: ['watchdogs-enhanced/**', '.github/workflows/build-watchdogs-enhanced.yml']
   workflow_dispatch:
 permissions:
@@ -46,9 +46,9 @@ jobs:
           New-Item -ItemType Directory -Force stage/bin | Out-Null
           Copy-Item watchdogs-enhanced/WatchDogs-Enhanced.addon64,watchdogs-enhanced/WatchDogs-Enhanced.ini stage/bin/
           Copy-Item watchdogs-enhanced/README.md,LICENSE.md stage/
-          Compress-Archive -Path stage/* -DestinationPath WatchDogs-Enhanced-v0.1.7-quality.zip
+          Compress-Archive -Path stage/* -DestinationPath WatchDogs-Enhanced-VMB2-experimental.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: WatchDogs-Enhanced-v0.1.7-quality
-          path: WatchDogs-Enhanced-v0.1.7-quality.zip
+          name: WatchDogs-Enhanced-VMB2-experimental
+          path: WatchDogs-Enhanced-VMB2-experimental.zip
           if-no-files-found: error
