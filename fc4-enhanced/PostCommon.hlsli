@@ -2,7 +2,7 @@
 float3 KyratPost(Texture2D<float4> col, Texture2D<float2> mv, Texture2D<float> dep,
                  SamplerState samp, float2 uv, float2 dims, float2 mvscale,
                  float4 p, float4 g, float3 base, float quality) {
-    float3 c=base;
+    float3 c=base;float lensPower=fmod(floor(p.w/128),128.0)*.01,lensRadius=fmod(floor(p.w/16384),256.0)*.01,lensQuality=floor(p.w/4194304);p.w=fmod(p.w,128.0)*.01;
     // Use the same lens transformation for all samples, rather than adding an
     // unblurred red/blue difference on top of the integrated motion result.
     float2 r=uv*2-1;
@@ -65,6 +65,10 @@ float3 KyratPost(Texture2D<float4> col, Texture2D<float2> mv, Texture2D<float> d
             }
         }
     }
+if(lensPower>0 && lensRadius>0){float lensK=smoothstep(.30,.68,length(uv-.5));if(lensK>0){float3 lensSum=c*1.5;int lensCount=lensQuality>.5?16:8;
+[loop]for(int j=0;j<lensCount;j++){float a=(j%8)*.78539816+(j>=8?.39269908:0.0);float2 off=float2(cos(a),sin(a))*2.8*lensK*lensRadius*(j>=8?1.0:.52)/dims;
+lensSum+=col.SampleLevel(samp,clamp(uv+off,.5/dims,1-.5/dims),0).rgb*(j>=8?.45:1.0);}
+c=lerp(c,lensSum/(lensCount==16?13.1:9.5),.65*lensK*lensPower);}}
     [branch] if(g.x!=0||g.y!=1||g.z!=0||g.w!=0) {
         const float3 Y=float3(.2126,.7152,.0722);
         c=max(c,0);float l=dot(c,Y);

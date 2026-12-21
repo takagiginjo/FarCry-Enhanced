@@ -187,7 +187,7 @@ void overlay(effect_runtime*){
  if(ImGui::SliderInt("Motion Blur Quality",&kyrat.mb_quality,0,1,kyrat.mb_quality?"Quality (16 samples)":"Performance (8 samples)"))settings_save("MotionBlurQuality",kyrat.mb_quality);
  slider("Shutter speed","shutter",kyrat.shutter,0,100);slider("Max travel (1080p px)","travel",kyrat.travel,8,192);
  slider("Depth rejection","rejection",kyrat.rejection,0,100);slider("DLSS shutter scale","sr_scale",kyrat.sr_scale,0,100);
- slider("Chromatic aberration","ca",kyrat.ca,0,100);slider("Rockport intensity","rockport",kyrat.rockport,0,100);
+ slider("Peripheral defocus","lens",kyrat.lens,0,100);slider("Defocus radius (%)","lr",kyrat.lr,0,150);slider("Defocus quality (0=8, 1=16)","lq",kyrat.lq,0,1);slider("Chromatic aberration","ca",kyrat.ca,0,100);slider("Rockport intensity","rockport",kyrat.rockport,0,100);
  slider("Saturation","saturation",kyrat.saturation,0,150);slider("Contrast","contrast",kyrat.contrast,-100,100);slider("Temperature","temperature",kyrat.temperature,-100,100);
  ImGui::TextUnformatted("Native motion blur OFF. For native first test use captured temporal AA; for DLSS/DLAA use native AA OFF.");
 }
@@ -200,7 +200,7 @@ BOOL APIENTRY DllMain(HMODULE m,DWORD reason,LPVOID){
   char folder[MAX_PATH]{};GetModuleFileNameA(m,folder,MAX_PATH);auto slash=strrchr(folder,'\\');if(!slash){reshade::unregister_addon(m);return FALSE;}slash[1]=0;
   log_open(folder);settings_load(folder);CrashGuard cg("starting");if(cg.crashed_last_time()){settings.mode=Mode::Off;settings_save("enabled",0);}
   diag=get("rtss_diagnostic",0,0,2);if(diag)settings.mode=Mode::Off;
-  kyrat.legacy_guards=get("legacy_guards",1,0,1);kyrat.mb_quality=get("MotionBlurQuality",0,0,1);kyrat.motion=get("motion",1,0,1);kyrat.shutter=get("shutter",50,0,100);kyrat.travel=get("travel",96,8,192);kyrat.rejection=get("rejection",75,0,100);kyrat.ca=get("ca",0,0,100);kyrat.rockport=get("rockport",0,0,100);kyrat.saturation=get("saturation",100,0,150);kyrat.contrast=get("contrast",0,-100,100);kyrat.temperature=get("temperature",0,-100,100);kyrat.sr_scale=get("sr_scale",65,0,100);
+  kyrat.legacy_guards=get("legacy_guards",1,0,1);kyrat.mb_quality=get("MotionBlurQuality",0,0,1);kyrat.motion=get("motion",1,0,1);kyrat.shutter=get("shutter",50,0,100);kyrat.travel=get("travel",96,8,192);kyrat.rejection=get("rejection",75,0,100);kyrat.lens=get("lens",0,0,100);kyrat.lr=get("lr",100,0,150);kyrat.lq=get("lq",1,0,1);kyrat.ca=get("ca",0,0,100);kyrat.rockport=get("rockport",0,0,100);kyrat.saturation=get("saturation",100,0,150);kyrat.contrast=get("contrast",0,-100,100);kyrat.temperature=get("temperature",0,-100,100);kyrat.sr_scale=get("sr_scale",65,0,100);
   log_line("Kyrat Enhanced 0.1.3 API20; rtss_diagnostic=%u; no Present vtable hook or frame generation",diag);
   if(diag==1)return TRUE;
   reshade::register_event<reshade::addon_event::init_pipeline>(init_pipe);reshade::register_event<reshade::addon_event::destroy_pipeline>(destroy_pipe);
