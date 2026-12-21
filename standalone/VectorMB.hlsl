@@ -248,7 +248,10 @@ float3 Rockport(float3 rgb,float strength) {
     return lerp(rgb,saturate(grade),saturate(strength));
 }
 float4 main(float4 pos:SV_Position):SV_Target {
-    float4 color=Blur(pos);
+    float4 color=Blur(pos);float2 dims=Params.xy,uv=pos.xy/dims;float lensPower=Params.w<1.5?Quality.z:0,lensRadius=fmod(Quality.w,2.0),lensQuality=floor(Quality.w*.5);if(lensPower>0 && lensRadius>0){float lensK=smoothstep(.30,.68,length(uv-.5));if(lensK>0){float3 lensSum=color.rgb*1.5;int lensCount=lensQuality>.5?16:8;
+[loop]for(int j=0;j<lensCount;j++){float a=(j%8)*.78539816+(j>=8?.39269908:0.0);float2 off=float2(cos(a),sin(a))*2.8*lensK*lensRadius*(j>=8?1.0:.52)/dims;
+lensSum+=Scene.Load(int3(pixel(uv+off,uint2(dims)),0)).rgb*(j>=8?.45:1.0);}
+color.rgb=lerp(color.rgb,lensSum/(lensCount==16?13.1:9.5),.65*lensK*lensPower);}}
     if(Params.w<1.5&&Extra.w>0.0)color.rgb=Rockport(color.rgb,Extra.w);
     return color;
 }
