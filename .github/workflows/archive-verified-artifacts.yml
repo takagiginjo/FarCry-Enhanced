@@ -1,0 +1,70 @@
+name: Archive verified game mod artifacts
+on:
+  push:
+    branches: [maintenance/release-archive-20261225]
+    paths: ['.github/workflows/archive-verified-artifacts.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLAN: '[{"branch":"experiment/fc4-adaptive-vmb2","sha":"10be4d1c7d99cca0df7f297d828b2a3404ca717f","artifacts":[{"id":17434908096,"name":"FarCry4-Enhanced-VMB2-experimental","size":72466,"expired":false,"run":50795545436}],"title":"fc4 adaptive vmb2"},{"branch":"experiment/fc5-adaptive-vmb2","sha":"c34ea787fa0e1f09c0f17a565a08ef2055632b42","artifacts":[{"id":17435009799,"name":"FarCry-VectorMB-v2-Adaptive-Experimental","size":401323,"expired":false,"run":50795569085}],"title":"fc5 adaptive vmb2"}]'
+    steps:
+      - name: Verify and publish experimental releases
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, subprocess, pathlib, tempfile, zipfile, io, hashlib, re
+          repo = os.environ['GITHUB_REPOSITORY']
+          plan = json.loads(os.environ['PLAN'])
+          def gh(*args): return subprocess.check_output(['gh', *args])
+          def info(*args): return json.loads(gh(*args))
+          def safe_zip(z, depth=0):
+              if depth > 3: raise ValueError('Archive nesting exceeds limit')
+              for item in z.infolist():
+                  name = item.filename.replace('\\', '/')
+                  if name.startswith('/') or '..' in name.split('/'): raise ValueError('Invalid archive path')
+                  if item.is_dir(): continue
+                  if pathlib.PurePosixPath(name).suffix.lower() in ('.exe','.xex','.iso','.pak','.forge','.big','.rpf','.rom','.xci','.nsp'):
+                      raise ValueError('Executable game/asset format not permitted in release: '+name)
+                  if name.lower().endswith('.zip'):
+                      if item.file_size > 150*1024*1024: raise ValueError('Nested archive too large')
+                      with zipfile.ZipFile(io.BytesIO(z.read(item))) as nested: safe_zip(nested, depth+1)
+              if z.testzip(): raise ValueError('Damaged artifact ZIP')
+          errors = []
+          for p in plan:
+              try:
+                  with tempfile.TemporaryDirectory() as work:
+                      assets = []
+                      for a in p['artifacts']:
+                          meta = info('api', f'/repos/{repo}/actions/artifacts/{a["id"]}')
+                          run = meta['workflow_run']
+                          if meta['expired'] or meta['name'] != a['name'] or run['head_sha'] != p['sha'] or run['id'] != a['run']:
+                              raise ValueError('Artifact identity changed')
+                          wf = info('api', f'/repos/{repo}/actions/runs/{a["run"]}')
+                          if wf['conclusion'] != 'success': raise ValueError('Build was not successful')
+                          fn = pathlib.Path(work) / (a['name']+'.zip')
+                          with fn.open('wb') as out: subprocess.run(['gh','api',f'/repos/{repo}/actions/artifacts/{a["id"]}/zip'],stdout=out,check=True)
+                          with zipfile.ZipFile(fn) as z: safe_zip(z)
+                          digest = meta.get('digest')
+                          if digest and digest.startswith('sha256:') and hashlib.sha256(fn.read_bytes()).hexdigest() != digest[7:]:
+                              raise ValueError('Artifact digest mismatch')
+                          assets.append(str(fn))
+                      tag = 'enhanced-'+re.sub(r'[^a-zA-Z0-9-]', '-', p['branch'])+'-'+p['sha'][:7]
+                      notes = 'Experimental build(s) archived from successful Actions runs. Source commit: '+p['sha']+'\\n\\n'+'\\n'.join(f'- {a["name"]}: https://github.com/{repo}/actions/runs/{a["run"]}' for a in p['artifacts'])+'\\n\\nCompilation verified; gameplay and compatibility are experimental. Follow the relevant branch installation instructions and license notices.'
+                      exists = subprocess.run(['gh','release','view',tag,'--repo',repo],capture_output=True).returncode==0
+                      if not exists: subprocess.run(['gh','release','create',tag,*assets,'--repo',repo,'--target',p['sha'],'--title',p['title']+' Enhanced Experimental','--notes',notes,'--prerelease'],check=True)
+                      v=info('release','view',tag,'--repo',repo,'--json','url,assets,isPrerelease')
+                      expected={pathlib.Path(x).name for x in assets}
+                      if not expected.issubset({x['name'] for x in v['assets']}): raise ValueError('Missing release asset')
+                      print('Verified release:',v['url'],flush=True)
+              except Exception as e:
+                  print('SKIPPED', p['branch'], str(e), flush=True)
+                  errors.append(p['branch'])
+          if errors: raise SystemExit('Some releases were not created: '+', '.join(errors))
+          PY
