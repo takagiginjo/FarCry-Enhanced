@@ -53,13 +53,24 @@ jobs:
                           digest = meta.get('digest')
                           if digest and digest.startswith('sha256:') and hashlib.sha256(fn.read_bytes()).hexdigest() != digest[7:]:
                               raise ValueError('Artifact digest mismatch')
-                          # Omit the optional disassembly utility from FC5's gameplay release only.
+                          # Remove only the optional disassembly utility, even inside nested ZIPs.
                           if p['branch']=='experiment/fc5-adaptive-vmb2':
+                              removed=[]
+                              def strip_tool(data, depth=0):
+                                  if depth>3: raise ValueError('Nested ZIP depth limit')
+                                  buf=io.BytesIO()
+                                  with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as dest:
+                                      for item in src.infolist():
+                                          name=item.filename.replace(chr(92),'/').lower()
+                                          if name.endswith('bin/duniadisassemble.exe'):
+                                              removed.append(item.filename); continue
+                                          contents=src.read(item)
+                                          if name.endswith('.zip'): contents=strip_tool(contents,depth+1)
+                                          dest.writestr(item,contents)
+                                  return buf.getvalue()
                               cleaned=fn.with_name(fn.stem+'-gameplay.zip')
-                              with zipfile.ZipFile(fn) as src, zipfile.ZipFile(cleaned,'w',zipfile.ZIP_DEFLATED) as dest:
-                                  for item in src.infolist():
-                                      if item.filename.replace('\\\\','/').lower()=='bin/duniadisassemble.exe': continue
-                                      dest.writestr(item,src.read(item))
+                              cleaned.write_bytes(strip_tool(fn.read_bytes()))
+                              print('Omitted optional tool:',removed,flush=True)
                               fn=cleaned
                           with zipfile.ZipFile(fn) as z: safe_zip(z)
                           assets.append(str(fn))
