@@ -50,7 +50,7 @@ jobs:
                           if wf['conclusion'] != 'success': raise ValueError('Build was not successful')
                           fn = pathlib.Path(work) / (a['name']+'.zip')
                           with fn.open('wb') as out: subprocess.run(['gh','api',f'/repos/{repo}/actions/artifacts/{a["id"]}/zip'],stdout=out,check=True)
-                                      digest = meta.get('digest')
+                          digest = meta.get('digest')
                           if digest and digest.startswith('sha256:') and hashlib.sha256(fn.read_bytes()).hexdigest() != digest[7:]:
                               raise ValueError('Artifact digest mismatch')
                           # Omit the optional disassembly utility from FC5's gameplay release only.
@@ -65,6 +65,7 @@ jobs:
                           assets.append(str(fn))
                       tag = 'enhanced-'+re.sub(r'[^a-zA-Z0-9-]', '-', p['branch'])+'-'+p['sha'][:7]
                       notes = 'Experimental build(s) archived from successful Actions runs. Source commit: '+p['sha']+'\\n\\n'+'\\n'.join(f'- {a["name"]}: https://github.com/{repo}/actions/runs/{a["run"]}' for a in p['artifacts'])+'\\n\\nCompilation verified; gameplay and compatibility are experimental. Follow the relevant branch installation instructions and license notices.'
+                      if p['branch']=='experiment/fc5-adaptive-vmb2': notes += '\n\nOptional DuniaDisassemble.exe omitted from this gameplay ZIP.'
                       exists = subprocess.run(['gh','release','view',tag,'--repo',repo],capture_output=True).returncode==0
                       if not exists: subprocess.run(['gh','release','create',tag,*assets,'--repo',repo,'--target',p['sha'],'--title',p['title']+' Enhanced Experimental','--notes',notes,'--prerelease'],check=True)
                       v=info('release','view',tag,'--repo',repo,'--json','url,assets,isPrerelease')
