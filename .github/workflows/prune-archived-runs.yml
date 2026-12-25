@@ -1,0 +1,51 @@
+name: Retain three archived game-branch runs
+on:
+  push:
+    branches: [maintenance/release-archive-20261225]
+    paths: ['.github/workflows/prune-archived-runs.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLAN: '[{"branch":"experiment/fc4-adaptive-vmb2","sha":"10be4d1c7d99cca0df7f297d828b2a3404ca717f","artifacts":[{"id":17434908096,"name":"FarCry4-Enhanced-VMB2-experimental","size":72466,"expired":false,"run":50795545436}],"title":"fc4 adaptive vmb2"},{"branch":"experiment/fc5-adaptive-vmb2","sha":"c34ea787fa0e1f09c0f17a565a08ef2055632b42","artifacts":[{"id":17435009799,"name":"FarCry-VectorMB-v2-Adaptive-Experimental","size":401323,"expired":false,"run":50795569085}],"title":"fc5 adaptive vmb2"}]'
+    steps:
+      - name: Verify release assets before pruning old runs
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, subprocess, re, urllib.parse
+          repo=os.environ['GITHUB_REPOSITORY']
+          plans=json.loads(os.environ['PLAN'])
+          def gh(*args): return subprocess.check_output(['gh',*args])
+          def info(*args): return json.loads(gh(*args))
+          for p in plans:
+              tag='enhanced-'+re.sub(r'[^a-zA-Z0-9-]','-',p['branch'])+'-'+p['sha'][:7]
+              release=info('release','view',tag,'--repo',repo,'--json','assets,url')
+              expected={a['name']+('-gameplay' if p['branch']=='experiment/fc5-adaptive-vmb2' else '')+'.zip' for a in p['artifacts']}
+              if not expected.issubset({a['name'] for a in release['assets'] if a.get('size',0)>0}):
+                  print('Skip branch: release assets not verified:',p['branch'])
+                  continue
+              branch=urllib.parse.quote(p['branch'],safe='')
+              all_runs=[]
+              for page in range(1,11):
+                  data=info('api',f'/repos/{repo}/actions/runs?branch={branch}&per_page=100&page={page}')
+                  runs=data['workflow_runs']
+                  all_runs.extend(runs)
+                  if len(runs)<100: break
+              completed=sorted([r for r in all_runs if r['head_branch']==p['branch'] and r['status']=='completed' and r['event'] in ('push','workflow_dispatch')],key=lambda r:(r['created_at'],r['id']),reverse=True)
+              keep={r['id'] for r in completed[:3]} | {a['run'] for a in p['artifacts']}
+              deleted=0
+              for r in completed:
+                  if r['id'] in keep: continue
+                  current=info('api',f'/repos/{repo}/actions/runs/{r["id"]}')
+                  if current['status']!='completed' or current['head_branch']!=p['branch']: continue
+                  subprocess.run(['gh','api','--method','DELETE',f'/repos/{repo}/actions/runs/{r["id"]}'],check=True)
+                  deleted+=1
+              print(f'PRUNED {p["branch"]}: removed {deleted}; retained {len(keep)} completed run IDs including archived build',flush=True)
+          PY
